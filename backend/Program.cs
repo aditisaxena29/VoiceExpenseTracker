@@ -11,6 +11,8 @@ builder.Services.AddControllers();
 builder.Services.AddOpenApi();
 
 builder.Services.AddSingleton<IDbConnectionFactory, DbConnectionFactory>();
+builder.Services.AddSingleton<IFinancialRulesEngine, FinancialRulesEngine>();
+builder.Services.AddScoped<IVoiceIngestionService, VoiceIngestionService>();
 
 builder.Services.AddHttpClient<ITranscriptionService, GroqTranscriptionService>(client =>
 {
@@ -19,6 +21,16 @@ builder.Services.AddHttpClient<ITranscriptionService, GroqTranscriptionService>(
 
     client.BaseAddress = new Uri("https://api.groq.com/openai/v1/");
     client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", groqKey);
+    client.Timeout = TimeSpan.FromSeconds(30);
+});
+
+builder.Services.AddHttpClient<IExtractionService, GeminiExtractionService>(client =>
+{
+    var geminiKey = builder.Configuration["Gemini:ApiKey"]
+        ?? throw new InvalidOperationException("Gemini:ApiKey is missing in configuration.");
+
+    client.BaseAddress = new Uri("https://generativelanguage.googleapis.com/v1beta/");
+    client.DefaultRequestHeaders.Add("x-goog-api-key", geminiKey);
     client.Timeout = TimeSpan.FromSeconds(30);
 });
 
