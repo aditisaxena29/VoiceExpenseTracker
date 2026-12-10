@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using VoiceTracker.Api.Models;
@@ -17,8 +18,17 @@ public sealed class GeminiExtractionService : IExtractionService
         PropertyNameCaseInsensitive = true
     };
 
+    private static readonly HashSet<HttpStatusCode> TransientCodes =
+    [
+        HttpStatusCode.TooManyRequests,    // 429
+        HttpStatusCode.InternalServerError,// 500
+        HttpStatusCode.BadGateway,         // 502
+        HttpStatusCode.ServiceUnavailable, // 503
+        HttpStatusCode.GatewayTimeout      // 504
+    ];
+
     private readonly HttpClient _http;
-    private readonly string _model;
+    private readonly string[] _models;
     private readonly ILogger<GeminiExtractionService> _logger;
 
     public GeminiExtractionService(
@@ -27,8 +37,12 @@ public sealed class GeminiExtractionService : IExtractionService
         ILogger<GeminiExtractionService> logger)
     {
         _http = http;
-        _model = config["Gemini:Model"] ?? "gemini-2.5-flash";
         _logger = logger;
+
+        var primary = config["Gemini:Model"] ?? "gemini-3.5-flash-lite";
+        _models = new[] { primary, "gemini-3.1-flash-lite", "gemini-3.6-flash" }
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
     }
 
     public async Task<ExtractionOutcome> ExtractAsync(
@@ -79,15 +93,7 @@ public sealed class GeminiExtractionService : IExtractionService
         };
 
         var jsonPayload = JsonSerializer.Serialize(requestBody);
-        using var content = new StringContent(jsonPayload, Encoding.UTF8, "application/json");
-        using var response = await _http.PostAsync($"models/{_model}:generateContent", content, ct);
-        var rawResponseBody = await response.Content.ReadAsStringAsync(ct);
-
-        if (!response.IsSuccessStatusCode)
-        {
-            _logger.LogError("Gemini API error {StatusCode}: {Body}", (int)response.StatusCode, rawResponseBody);
-            throw new HttpRequestException($"Gemini extraction failed ({(int)response.StatusCode}): {rawResponseBody}");
-        }
+        var rawResponseBody = await SendWithFallbackAsync(jsonPayload, ct);
 
         sw.Stop();
         var modelText = ExtractModelText(rawResponseBody);
@@ -95,6 +101,54 @@ public sealed class GeminiExtractionService : IExtractionService
             ?? throw new InvalidOperationException("Gemini returned an unparseable JSON extraction payload.");
 
         return new ExtractionOutcome(parsed, modelText, sw.ElapsedMilliseconds);
+    }
+
+    private async Task<string> SendWithFallbackAsync(string jsonPayload, CancellationToken ct)
+    {
+        Exception? lastError = null;
+
+        foreach (var model in _models)
+        {
+            for (var attempt = 1; attempt <= 2; attempt++)
+            {
+                using var content = new StringContent(jsonPayload, Encoding.UTF8, "application/json");
+                using var response = await _http.PostAsync($"models/{model}:generateContent", content, ct);
+                var body = await response.Content.ReadAsStringAsync(ct);
+
+                if (response.IsSuccessStatusCode)
+                {
+                    if (model != _models[0] || attempt > 1)
+                        _logger.LogInformation("Gemini extraction succeeded on {Model} (attempt {Attempt}).", model, attempt);
+                    return body;
+                }
+
+                lastError = new HttpRequestException($"Gemini extraction failed on {model} ({(int)response.StatusCode}): {body}");
+
+                // Retry transient overload/rate-limit once with backoff before failing over to next model
+                if (TransientCodes.Contains(response.StatusCode))
+                {
+                    _logger.LogWarning("Gemini transient {StatusCode} on {Model} (attempt {Attempt}).", (int)response.StatusCode, model, attempt);
+                    if (attempt == 1)
+                    {
+                        await Task.Delay(TimeSpan.FromMilliseconds(1200), ct);
+                        continue;
+                    }
+                    break; // Move to fallback model
+                }
+
+                // If a fallback model isn't available on this key (404), skip to next model; otherwise fail fast
+                if (response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    _logger.LogWarning("Gemini model {Model} returned 404; trying next fallback.", model);
+                    break;
+                }
+
+                _logger.LogError("Gemini non-retryable error {StatusCode} on {Model}: {Body}", (int)response.StatusCode, model, body);
+                throw lastError;
+            }
+        }
+
+        throw lastError ?? new InvalidOperationException("All Gemini extraction models failed.");
     }
 
     private static string ExtractModelText(string rawResponseBody)

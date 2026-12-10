@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.RegularExpressions;
 using VoiceTracker.Api.Models;
 
 namespace VoiceTracker.Api.Services;
@@ -13,30 +14,24 @@ public interface IFinancialRulesEngine
 
 public sealed class FinancialRulesEngine : IFinancialRulesEngine
 {
-    private static readonly string[] InvestKeywords =
-    [
+    private static readonly Regex InvestRegex = BuildKeywordRegex(
         "sip", "mutual fund", "nifty", "sensex", "zerodha", "groww", "kuvera",
         "ppf", "nps", "epf", "etf", "stock", "stocks", "equity", "gold bond",
-        "sgb", "fd", "fixed deposit", "rd", "investment", "invest"
-    ];
+        "sgb", "fd", "fixed deposit", "rd", "recurring deposit", "investment", "invest");
 
-    private static readonly string[] NeedsKeywords =
-    [
+    private static readonly Regex NeedsRegex = BuildKeywordRegex(
         "rent", "electricity", "water bill", "gas bill", "broadband", "wifi",
         "internet", "mobile recharge", "groceries", "grocery", "blinkit", "zepto",
         "bigbasket", "instamart", "dmart", "milk", "vegetables", "fruits",
         "pharmacy", "medicine", "doctor", "hospital", "medical", "insurance",
         "emi", "loan", "metro", "bus", "petrol", "diesel", "fuel", "commute",
-        "laundry", "maid", "cook", "utilities", "maintenance"
-    ];
+        "laundry", "maid", "cook", "utilities", "maintenance");
 
-    private static readonly string[] WantsKeywords =
-    [
+    private static readonly Regex WantsRegex = BuildKeywordRegex(
         "zomato", "swiggy", "dining", "restaurant", "cafe", "coffee", "starbucks",
         "movie", "bookmyshow", "netflix", "spotify", "prime", "myntra", "nykaa",
         "shopping", "clothes", "concert", "bar", "pub", "dessert", "ice cream",
-        "dominos", "pizza", "burger", "snacks", "trip", "vacation", "hotel"
-    ];
+        "dominos", "pizza", "burger", "snacks", "trip", "vacation", "hotel");
 
     private static readonly HashSet<string> ValidBuckets = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -57,7 +52,7 @@ public sealed class FinancialRulesEngine : IFinancialRulesEngine
         var merchant = string.IsNullOrWhiteSpace(raw.Merchant) ? null : raw.Merchant.Trim();
         var description = string.IsNullOrWhiteSpace(raw.Description) ? null : raw.Description.Trim();
 
-        var searchBlob = $"{category} {merchant} {description}".ToLowerInvariant();
+        var searchBlob = $"{category} {merchant} {description}";
         var bucket = ResolveBucket(searchBlob, raw.BucketHint);
         var occurredAt = ResolveOccurredAt(raw.OccurredDate, userTz);
 
@@ -108,16 +103,22 @@ public sealed class FinancialRulesEngine : IFinancialRulesEngine
         return results;
     }
 
+    private static Regex BuildKeywordRegex(params string[] keywords)
+    {
+        var pattern = @"\b(" + string.Join("|", keywords.Select(Regex.Escape)) + @")\b";
+        return new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    }
+
     private static string ResolveBucket(string searchBlob, string? llmHint)
     {
-        // Deterministic rules win over LLM hints for known merchants/categories
-        if (InvestKeywords.Any(k => searchBlob.Contains(k, StringComparison.Ordinal)))
+        // Deterministic whole-word rules win over LLM hints for known merchants/categories
+        if (InvestRegex.IsMatch(searchBlob))
             return "invest";
 
-        if (NeedsKeywords.Any(k => searchBlob.Contains(k, StringComparison.Ordinal)))
+        if (NeedsRegex.IsMatch(searchBlob))
             return "needs";
 
-        if (WantsKeywords.Any(k => searchBlob.Contains(k, StringComparison.Ordinal)))
+        if (WantsRegex.IsMatch(searchBlob))
             return "wants";
 
         if (!string.IsNullOrWhiteSpace(llmHint) && ValidBuckets.Contains(llmHint.Trim()))
