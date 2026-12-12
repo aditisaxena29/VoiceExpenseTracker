@@ -14,6 +14,7 @@ builder.Services.AddSingleton<IDbConnectionFactory, DbConnectionFactory>();
 builder.Services.AddSingleton<IFinancialRulesEngine, FinancialRulesEngine>();
 builder.Services.AddSingleton<ISqlSafetyValidator, SqlSafetyValidator>();
 builder.Services.AddScoped<IVoiceIngestionService, VoiceIngestionService>();
+builder.Services.AddScoped<ITelegramUpdateHandler, TelegramUpdateHandler>();
 
 builder.Services.AddHttpClient<ITranscriptionService, GroqTranscriptionService>(client =>
 {
@@ -37,6 +38,12 @@ Action<HttpClient> configureGemini = client =>
 
 builder.Services.AddHttpClient<IExtractionService, GeminiExtractionService>(configureGemini);
 builder.Services.AddHttpClient<ITextToSqlService, TextToSqlService>(configureGemini);
+
+builder.Services.AddHttpClient<ITelegramBotClient, TelegramBotClient>(client =>
+{
+    client.BaseAddress = new Uri("https://api.telegram.org/");
+    client.Timeout = TimeSpan.FromSeconds(30);
+});
 
 var app = builder.Build();
 
