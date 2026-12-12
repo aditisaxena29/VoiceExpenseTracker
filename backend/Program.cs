@@ -4,13 +4,29 @@ using Hangfire;
 using Hangfire.PostgreSql;
 using VoiceTracker.Api.Data;
 using VoiceTracker.Api.Services;
+using VoiceTracker.Api.Telemetry;
 
 DefaultTypeMap.MatchNamesWithUnderscores = true;
 
 var builder = WebApplication.CreateBuilder(args);
 
+builder.AddVoiceTrackerTelemetry();
+
 builder.Services.AddControllers();
 builder.Services.AddOpenApi();
+
+var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>()
+    ?? ["http://localhost:5173", "http://127.0.0.1:5173"];
+
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy("FrontendPolicy", policy =>
+    {
+        policy.WithOrigins(allowedOrigins)
+              .AllowAnyHeader()
+              .AllowAnyMethod();
+    });
+});
 
 var defaultConnection = builder.Configuration.GetConnectionString("DefaultConnection")
     ?? throw new InvalidOperationException("ConnectionStrings:DefaultConnection is missing.");
@@ -20,6 +36,7 @@ builder.Services.AddSingleton<IFinancialRulesEngine, FinancialRulesEngine>();
 builder.Services.AddSingleton<ISqlSafetyValidator, SqlSafetyValidator>();
 builder.Services.AddScoped<IVoiceIngestionService, VoiceIngestionService>();
 builder.Services.AddScoped<ITelegramUpdateHandler, TelegramUpdateHandler>();
+builder.Services.AddScoped<IDashboardService, DashboardService>();
 
 builder.Services.AddHttpClient<ITranscriptionService, GroqTranscriptionService>(client =>
 {
@@ -61,7 +78,6 @@ builder.Services.AddHttpClient<ITelegramBotClient, TelegramBotClient>(client =>
     client.Timeout = TimeSpan.FromSeconds(30);
 });
 
-// Hangfire backed by Supabase PostgreSQL (tuned for free-tier connection limits)
 builder.Services.AddHangfire(cfg => cfg
     .SetDataCompatibilityLevel(CompatibilityLevel.Version_180)
     .UseSimpleAssemblyNameTypeSerializer()
@@ -88,7 +104,6 @@ if (app.Environment.IsDevelopment())
     app.UseHangfireDashboard("/hangfire");
 }
 
-// Schedule recurring Weekly Digest every Sunday at 8:00 PM IST
 using (var scope = app.Services.CreateScope())
 {
     var recurringJobs = scope.ServiceProvider.GetRequiredService<IRecurringJobManager>();
@@ -108,7 +123,23 @@ using (var scope = app.Services.CreateScope())
 }
 
 app.UseHttpsRedirection();
+app.UseCors("FrontendPolicy");
 app.UseAuthorization();
+
+app.MapGet("/health", async (IDbConnectionFactory db, CancellationToken ct) =>
+{
+    try
+    {
+        await using var conn = await db.OpenAppConnectionAsync(ct);
+        await conn.ExecuteScalarAsync<int>("SELECT 1;");
+        return Results.Ok(new { status = "healthy", database = "connected", utc = DateTime.UtcNow });
+    }
+    catch (Exception ex)
+    {
+        return Results.Json(new { status = "unhealthy", error = ex.Message }, statusCode: 503);
+    }
+});
+
 app.MapControllers();
 
 app.Run();
