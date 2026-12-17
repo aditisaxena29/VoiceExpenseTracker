@@ -84,3 +84,20 @@ public sealed record UpdateExpenseRequest(
     string? Merchant,
     string? Description,
     DateTimeOffset OccurredAt);
+
+public sealed record CreateHabitRequest(
+    string Name,
+    string Unit,
+    decimal TargetValue,
+    string Cadence = "daily");
+
+public sealed record UpdateHabitRequest(
+    string Name,
+    string Unit,
+    decimal TargetValue,
+    string Cadence,
+    bool IsActive = true);
+
+public sealed record LogHabitRequest(
+    decimal Value,
+    DateOnly? LoggedDate = null);

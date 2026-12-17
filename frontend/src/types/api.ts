@@ -108,3 +108,32 @@ export interface VoiceUploadResponse {
   habitsLogged?: number;
   [key: string]: unknown;
 }
+
+export interface CreateHabitRequest {
+  name: string;
+  unit: string;
+  targetValue: number;
+  cadence: 'daily' | 'weekly';
+}
+
+export interface UpdateHabitRequest {
+  name: string;
+  unit: string;
+  targetValue: number;
+  cadence: 'daily' | 'weekly';
+  isActive: boolean;
+}
+
+export interface LogHabitRequest {
+  value: number;
+  loggedDate?: string;
+}
+
+export interface HabitDefinitionDto {
+  id: string;
+  name: string;
+  unit: string;
+  targetValue: number;
+  cadence: string;
+  isActive: boolean;
+}

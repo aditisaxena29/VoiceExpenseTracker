@@ -6,6 +6,11 @@ import type {
   PagedExpensesResponse,
   UpdateExpenseRequest,
   VoiceUploadResponse,
+  CreateHabitRequest, 
+  HabitDefinitionDto, 
+  HabitLogPoint, 
+  LogHabitRequest, 
+  UpdateHabitRequest
 } from '../types/api';
 
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:5026').replace(/\/+$/, '');
@@ -93,4 +98,30 @@ export const api = {
   },
 
   getHabits: (days = 7) => request<HabitStatusDto[]>(`/api/habits?days=${days}`),
+
+  createHabit: (payload: CreateHabitRequest) =>
+    request<HabitDefinitionDto>('/api/habits', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  updateHabit: (id: string, payload: UpdateHabitRequest) =>
+    request<HabitDefinitionDto>(`/api/habits/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  logHabit: (habitId: string, payload: LogHabitRequest) =>
+    request<HabitLogPoint>(`/api/habits/${encodeURIComponent(habitId)}/logs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  deleteHabitLog: (logId: string) =>
+    request<void>(`/api/habits/logs/${encodeURIComponent(logId)}`, {
+      method: 'DELETE',
+    }),
 };

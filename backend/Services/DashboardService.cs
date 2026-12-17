@@ -22,6 +22,10 @@ public interface IDashboardService
     Task<bool> DeleteExpenseAsync(Guid expenseId, CancellationToken ct = default);
     Task<IReadOnlyList<HabitStatusDto>> GetHabitsAsync(int days = 7, CancellationToken ct = default);
     Task<ExpenseItemDto?> UpdateExpenseAsync(Guid expenseId, UpdateExpenseRequest request, CancellationToken ct = default);
+    Task<HabitDefinitionRow> CreateHabitAsync(CreateHabitRequest request, CancellationToken ct = default);
+    Task<HabitDefinitionRow?> UpdateHabitAsync(Guid habitId, UpdateHabitRequest request, CancellationToken ct = default);
+    Task<HabitLogPoint?> LogHabitAsync(Guid habitId, LogHabitRequest request, CancellationToken ct = default);
+    Task<bool> DeleteHabitLogAsync(Guid logId, CancellationToken ct = default);
 }
 
 public sealed class DashboardService : IDashboardService
@@ -292,6 +296,155 @@ public sealed class DashboardService : IDashboardService
         await using var conn = await _db.OpenAppConnectionAsync(ct);
         var user = await ResolveUserAsync(conn);
         return await LoadHabitStatusesAsync(conn, user, Math.Clamp(days, 1, 90));
+    }
+
+    public async Task<HabitDefinitionRow> CreateHabitAsync(
+        CreateHabitRequest request,
+        CancellationToken ct = default)
+    {
+        var name = request.Name?.Trim();
+        var unit = request.Unit?.Trim();
+        var cadence = request.Cadence?.Trim().ToLowerInvariant();
+
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("Habit name is required.");
+        if (string.IsNullOrWhiteSpace(unit))
+            throw new ArgumentException("Unit is required (e.g. km, pages, mins).");
+        if (request.TargetValue <= 0m)
+            throw new ArgumentException("Target value must be greater than zero.");
+        if (cadence is not ("daily" or "weekly"))
+            throw new ArgumentException("Cadence must be 'daily' or 'weekly'.");
+
+        await using var conn = await _db.OpenAppConnectionAsync(ct);
+        var user = await ResolveUserAsync(conn);
+
+        try
+        {
+            return await conn.QuerySingleAsync<HabitDefinitionRow>(
+                """
+                INSERT INTO public.habits (user_id, name, unit, target_value, cadence, is_active)
+                VALUES (@UserId, @Name, @Unit, @TargetValue, @Cadence, TRUE)
+                RETURNING id, name, unit, target_value, cadence, is_active;
+                """,
+                new
+                {
+                    UserId = user.Id,
+                    Name = name,
+                    Unit = unit,
+                    TargetValue = Math.Round(request.TargetValue, 2, MidpointRounding.AwayFromZero),
+                    Cadence = cadence
+                });
+        }
+        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation)
+        {
+            throw new ArgumentException($"A habit named '{name}' already exists.");
+        }
+    }
+
+    public async Task<HabitDefinitionRow?> UpdateHabitAsync(
+        Guid habitId,
+        UpdateHabitRequest request,
+        CancellationToken ct = default)
+    {
+        var name = request.Name?.Trim();
+        var unit = request.Unit?.Trim();
+        var cadence = request.Cadence?.Trim().ToLowerInvariant();
+
+        if (string.IsNullOrWhiteSpace(name))
+            throw new ArgumentException("Habit name is required.");
+        if (string.IsNullOrWhiteSpace(unit))
+            throw new ArgumentException("Unit is required.");
+        if (request.TargetValue <= 0m)
+            throw new ArgumentException("Target value must be greater than zero.");
+        if (cadence is not ("daily" or "weekly"))
+            throw new ArgumentException("Cadence must be 'daily' or 'weekly'.");
+
+        await using var conn = await _db.OpenAppConnectionAsync(ct);
+        var user = await ResolveUserAsync(conn);
+
+        try
+        {
+            return await conn.QuerySingleOrDefaultAsync<HabitDefinitionRow>(
+                """
+                UPDATE public.habits
+                SET name = @Name,
+                    unit = @Unit,
+                    target_value = @TargetValue,
+                    cadence = @Cadence,
+                    is_active = @IsActive
+                WHERE id = @Id AND user_id = @UserId
+                RETURNING id, name, unit, target_value, cadence, is_active;
+                """,
+                new
+                {
+                    Id = habitId,
+                    UserId = user.Id,
+                    Name = name,
+                    Unit = unit,
+                    TargetValue = Math.Round(request.TargetValue, 2, MidpointRounding.AwayFromZero),
+                    Cadence = cadence,
+                    request.IsActive
+                });
+        }
+        catch (PostgresException ex) when (ex.SqlState == PostgresErrorCodes.UniqueViolation)
+        {
+            throw new ArgumentException($"Another habit named '{name}' already exists.");
+        }
+    }
+
+    public async Task<HabitLogPoint?> LogHabitAsync(
+        Guid habitId,
+        LogHabitRequest request,
+        CancellationToken ct = default)
+    {
+        if (request.Value <= 0m)
+            throw new ArgumentException("Logged value must be greater than zero.");
+
+        await using var conn = await _db.OpenAppConnectionAsync(ct);
+        var user = await ResolveUserAsync(conn);
+
+        var ownsHabit = await conn.ExecuteScalarAsync<bool>(
+            "SELECT EXISTS(SELECT 1 FROM public.habits WHERE id = @Id AND user_id = @UserId AND is_active = TRUE);",
+            new { Id = habitId, UserId = user.Id });
+
+        if (!ownsHabit)
+            return null;
+
+        var tz = ResolveTimeZone(user.Timezone);
+        var todayLocal = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, tz).DateTime);
+        var loggedDate = request.LoggedDate ?? todayLocal;
+
+        return await conn.QuerySingleAsync<HabitLogPoint>(
+            """
+            INSERT INTO public.habit_logs (user_id, habit_id, value, logged_date)
+            VALUES (@UserId, @HabitId, @Value, @LoggedDate)
+            RETURNING id, habit_id, value, logged_date::timestamp AS logged_date;
+            """,
+            new
+            {
+                UserId = user.Id,
+                HabitId = habitId,
+                Value = Math.Round(request.Value, 2, MidpointRounding.AwayFromZero),
+                LoggedDate = loggedDate.ToDateTime(TimeOnly.MinValue)
+            });
+    }
+
+    public async Task<bool> DeleteHabitLogAsync(Guid logId, CancellationToken ct = default)
+    {
+        await using var conn = await _db.OpenAppConnectionAsync(ct);
+        var user = await ResolveUserAsync(conn);
+
+        var deleted = await conn.ExecuteAsync(
+            """
+            DELETE FROM public.habit_logs hl
+            USING public.habits h
+            WHERE hl.habit_id = h.id
+              AND hl.id = @LogId
+              AND h.user_id = @UserId;
+            """,
+            new { LogId = logId, UserId = user.Id });
+
+        return deleted > 0;
     }
 
     private static async Task<IReadOnlyList<HabitStatusDto>> LoadHabitStatusesAsync(
