@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using VoiceTracker.Api.Services;
+using VoiceTracker.Api.Models;
 
 namespace VoiceTracker.Api.Controllers;
 
@@ -31,5 +32,22 @@ public sealed class ExpensesController : ControllerBase
     {
         var deleted = await _dashboard.DeleteExpenseAsync(id, ct);
         return deleted ? NoContent() : NotFound();
+    }
+
+    [HttpPut("{id:guid}")]
+    public async Task<IActionResult> UpdateExpense(
+        Guid id,
+        [FromBody] UpdateExpenseRequest request,
+        CancellationToken ct = default)
+    {
+        try
+        {
+            var updated = await _dashboard.UpdateExpenseAsync(id, request, ct);
+            return updated is null ? NotFound() : Ok(updated);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
     }
 }

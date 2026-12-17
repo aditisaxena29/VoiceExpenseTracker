@@ -33,7 +33,8 @@ public sealed class VoiceController : ControllerBase
             return BadRequest(new { error = validationError });
 
         await using var stream = audio!.OpenReadStream();
-        var result = await _transcription.TranscribeAsync(stream, audio.FileName, audio.ContentType, ct);
+        var contentType = NormalizeContentType(audio.ContentType);
+        var result = await _transcription.TranscribeAsync(stream, audio.FileName, contentType, ct);
         return Ok(result);
     }
 
@@ -70,7 +71,8 @@ public sealed class VoiceController : ControllerBase
             return BadRequest(new { error = validationError });
 
         await using var stream = audio!.OpenReadStream();
-        var transcription = await _transcription.TranscribeAsync(stream, audio.FileName, audio.ContentType, ct);
+        var contentType = NormalizeContentType(audio.ContentType);
+        var transcription = await _transcription.TranscribeAsync(stream, audio.FileName, contentType, ct);
 
         if (string.IsNullOrWhiteSpace(transcription.Transcript))
             return UnprocessableEntity(new { error = "Audio produced an empty transcript." });
@@ -102,5 +104,14 @@ public sealed class VoiceController : ControllerBase
             return $"Unsupported audio format '{ext}'.";
 
         return null;
+    }
+
+    private static string NormalizeContentType(string? contentType)
+    {
+        if (string.IsNullOrWhiteSpace(contentType))
+            return "audio/webm";
+
+        var baseType = contentType.Split(';')[0].Trim();
+        return string.IsNullOrWhiteSpace(baseType) ? "audio/webm" : baseType;
     }
 }

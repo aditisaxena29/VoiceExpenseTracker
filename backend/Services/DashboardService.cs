@@ -21,6 +21,7 @@ public interface IDashboardService
         CancellationToken ct = default);
     Task<bool> DeleteExpenseAsync(Guid expenseId, CancellationToken ct = default);
     Task<IReadOnlyList<HabitStatusDto>> GetHabitsAsync(int days = 7, CancellationToken ct = default);
+    Task<ExpenseItemDto?> UpdateExpenseAsync(Guid expenseId, UpdateExpenseRequest request, CancellationToken ct = default);
 }
 
 public sealed class DashboardService : IDashboardService
@@ -237,6 +238,50 @@ public sealed class DashboardService : IDashboardService
             new { Id = expenseId, UserId = user.Id });
 
         return deleted > 0;
+    }
+
+    public async Task<ExpenseItemDto?> UpdateExpenseAsync(
+        Guid expenseId,
+        UpdateExpenseRequest request,
+        CancellationToken ct = default)
+    {
+        if (request.Amount <= 0m)
+            throw new ArgumentException("Amount must be greater than zero.");
+
+        var category = request.Category?.Trim();
+        if (string.IsNullOrWhiteSpace(category))
+            throw new ArgumentException("Category is required.");
+
+        var bucket = request.Bucket?.Trim().ToLowerInvariant();
+        if (bucket is not ("needs" or "wants" or "invest"))
+            throw new ArgumentException("Bucket must be one of: needs, wants, invest.");
+
+        await using var conn = await _db.OpenAppConnectionAsync(ct);
+        var user = await ResolveUserAsync(conn);
+
+        return await conn.QuerySingleOrDefaultAsync<ExpenseItemDto>(
+            """
+            UPDATE public.expenses
+            SET amount = @Amount,
+                category = @Category,
+                bucket = @Bucket,
+                merchant = @Merchant,
+                description = @Description,
+                occurred_at = @OccurredAt
+            WHERE id = @Id AND user_id = @UserId
+            RETURNING id, amount, category, bucket, merchant, description, occurred_at, created_at;
+            """,
+            new
+            {
+                Id = expenseId,
+                UserId = user.Id,
+                Amount = Math.Round(request.Amount, 2, MidpointRounding.AwayFromZero),
+                Category = category,
+                Bucket = bucket,
+                Merchant = string.IsNullOrWhiteSpace(request.Merchant) ? null : request.Merchant.Trim(),
+                Description = string.IsNullOrWhiteSpace(request.Description) ? null : request.Description.Trim(),
+                OccurredAt = request.OccurredAt.ToUniversalTime()
+            });
     }
 
     public async Task<IReadOnlyList<HabitStatusDto>> GetHabitsAsync(int days = 7, CancellationToken ct = default)

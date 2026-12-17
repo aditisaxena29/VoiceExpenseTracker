@@ -76,3 +76,11 @@ public sealed record HabitStatusDto(
     int CurrentStreakDays,
     decimal CompletionPct,
     IReadOnlyList<HabitLogPoint> RecentLogs);
+
+public sealed record UpdateExpenseRequest(
+    decimal Amount,
+    string Category,
+    string Bucket,
+    string? Merchant,
+    string? Description,
+    DateTimeOffset OccurredAt);

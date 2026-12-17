@@ -88,3 +88,23 @@ export interface PagedExpensesResponse {
   filteredTotal: number;
   items: ExpenseItemDto[];
 }
+
+export interface UpdateExpenseRequest {
+  amount: number;
+  category: string;
+  bucket: 'needs' | 'wants' | 'invest';
+  merchant: string | null;
+  description: string | null;
+  occurredAt: string;
+}
+
+export interface VoiceUploadResponse {
+  transcript?: string;
+  rawTranscript?: string;
+  text?: string;
+  reply?: string;
+  message?: string;
+  expensesLogged?: number;
+  habitsLogged?: number;
+  [key: string]: unknown;
+}

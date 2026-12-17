@@ -1,11 +1,16 @@
 import type {
   DashboardOverviewResponse,
+  ExpenseItemDto,
   HabitStatusDto,
   HealthResponse,
   PagedExpensesResponse,
+  UpdateExpenseRequest,
+  VoiceUploadResponse,
 } from '../types/api';
 
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:5026').replace(/\/+$/, '');
+const VOICE_UPLOAD_PATH = import.meta.env.VITE_VOICE_UPLOAD_PATH ?? '/api/voice/ingest-audio';
+const VOICE_FIELD_NAME = import.meta.env.VITE_VOICE_FIELD_NAME ?? 'audio';
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BASE_URL}${path}`, {
@@ -57,8 +62,35 @@ export const api = {
     return request<PagedExpensesResponse>(`/api/expenses${qs ? `?${qs}` : ''}`);
   },
 
+  updateExpense: (id: string, payload: UpdateExpenseRequest) =>
+    request<ExpenseItemDto>(`/api/expenses/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
   deleteExpense: (id: string) =>
     request<void>(`/api/expenses/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  uploadVoiceNote: async (audio: Blob | File, filename = 'voice-note.webm') => {
+    const form = new FormData();
+    form.append(VOICE_FIELD_NAME, audio, audio instanceof File ? audio.name : filename);
+    const normalizedPath = VOICE_UPLOAD_PATH.startsWith('/')
+      ? VOICE_UPLOAD_PATH
+      : `/${VOICE_UPLOAD_PATH}`;
+
+    const res = await fetch(`${BASE_URL}${normalizedPath}`, {
+      method: 'POST',
+      body: form,
+    });
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`Upload failed (${res.status}): ${text || res.statusText}`);
+    }
+
+    return (await res.json()) as VoiceUploadResponse;
+  },
 
   getHabits: (days = 7) => request<HabitStatusDto[]>(`/api/habits?days=${days}`),
 };
