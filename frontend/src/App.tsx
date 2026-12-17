@@ -1,5 +1,6 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { Layout } from './components/Layout';
+import { AnalyticsPage } from './pages/AnalyticsPage';
 import { ExpensesPage } from './pages/ExpensesPage';
 import { HabitsPage } from './pages/HabitsPage';
 import { OverviewPage } from './pages/OverviewPage';
@@ -23,7 +24,7 @@ export default function App() {
           <Route index element={<OverviewPage />} />
           <Route path="expenses" element={<ExpensesPage />} />
           <Route path="habits" element={<HabitsPage />} />
-          <Route path="analytics" element={<ComingSoon title="AI Text-to-SQL Analyst" day="Day 11" />} />
+          <Route path="analytics" element={<AnalyticsPage />} />
           <Route path="reports" element={<ComingSoon title="Weekly Digest Archive" day="Day 12" />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>

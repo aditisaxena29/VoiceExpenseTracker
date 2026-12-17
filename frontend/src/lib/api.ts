@@ -10,7 +10,8 @@ import type {
   HabitDefinitionDto, 
   HabitLogPoint, 
   LogHabitRequest, 
-  UpdateHabitRequest
+  UpdateHabitRequest,
+  AnalyticsQueryResult
 } from '../types/api';
 
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:5026').replace(/\/+$/, '');
@@ -38,7 +39,96 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+function normalizeAnalyticsResponse(raw: Record<string, unknown>): AnalyticsQueryResult {
+  const answer = String(
+    raw.answer ??
+      raw.summary ??
+      raw.explanation ??
+      raw.naturalLanguageAnswer ??
+      raw.message ??
+      'Query completed.',
+  );
+
+  const sqlValue = raw.sql ?? raw.generatedSql ?? raw.executedSql ?? raw.querySql ?? null;
+  const sql = typeof sqlValue === 'string' && sqlValue.trim().length > 0 ? sqlValue.trim() : null;
+
+  const rawRows = Array.isArray(raw.rows)
+    ? raw.rows
+    : Array.isArray(raw.results)
+      ? raw.results
+      : Array.isArray(raw.data)
+        ? raw.data
+        : [];
+
+  const rows: Record<string, unknown>[] = rawRows.map((row) =>
+    row && typeof row === 'object' && !Array.isArray(row)
+      ? (row as Record<string, unknown>)
+      : { value: row },
+  );
+
+  const explicitCols = Array.isArray(raw.columns)
+    ? raw.columns.map((c) => String(c))
+    : [];
+
+  const columns =
+    explicitCols.length > 0
+      ? explicitCols
+      : rows.length > 0
+        ? Object.keys(rows[0])
+        : [];
+
+  const rowCount = typeof raw.rowCount === 'number' ? raw.rowCount : rows.length;
+
+  const execRaw = raw.executionMs ?? raw.elapsedMs ?? raw.durationMs;
+  const executionMs = typeof execRaw === 'number' ? execRaw : undefined;
+
+  const transcriptVal = raw.transcript ?? raw.rawTranscript;
+  const transcript = typeof transcriptVal === 'string' ? transcriptVal : undefined;
+
+  const questionVal = raw.question;
+  const question = typeof questionVal === 'string' ? questionVal : undefined;
+
+  return {
+    question,
+    transcript,
+    answer,
+    sql,
+    columns,
+    rows,
+    rowCount,
+    executionMs,
+    raw,
+  };
+}
+
 export const api = {
+  queryAnalytics: async (question: string) => {
+    const raw = await request<Record<string, unknown>>('/api/analytics/query', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ question }),
+    });
+    return normalizeAnalyticsResponse(raw);
+  },
+
+  queryAnalyticsAudio: async (audio: Blob | File, filename = 'analytics-query.webm') => {
+    const form = new FormData();
+    form.append('audio', audio, audio instanceof File ? audio.name : filename);
+
+    const res = await fetch(`${BASE_URL}/api/analytics/query-audio`, {
+      method: 'POST',
+      body: form,
+    });
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`API ${res.status}: ${text || res.statusText}`);
+    }
+
+    const raw = (await res.json()) as Record<string, unknown>;
+    return normalizeAnalyticsResponse(raw);
+  },
+  
   getHealth: () => request<HealthResponse>('/health'),
 
   getOverview: (month?: string) => {

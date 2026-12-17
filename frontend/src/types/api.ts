@@ -137,3 +137,15 @@ export interface HabitDefinitionDto {
   cadence: string;
   isActive: boolean;
 }
+
+export interface AnalyticsQueryResult {
+  question?: string;
+  transcript?: string;
+  answer: string;
+  sql: string | null;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  rowCount: number;
+  executionMs?: number;
+  raw?: Record<string, unknown>;
+}
