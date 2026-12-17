@@ -1,0 +1,90 @@
+export interface HealthResponse {
+  status: 'healthy' | 'unhealthy';
+  database?: string;
+  utc?: string;
+  error?: string;
+}
+
+export interface BudgetProfileSummary {
+  monthlyIncome: number;
+  needsPct: number;
+  wantsPct: number;
+  investPct: number;
+}
+
+export interface BucketSnapshot {
+  bucket: 'needs' | 'wants' | 'invest' | string;
+  monthlyBudget: number;
+  spentThisMonth: number;
+  remaining: number;
+  utilizationPct: number;
+  isOverBudget: boolean;
+}
+
+export interface CategorySpendRow {
+  category: string;
+  bucket: string;
+  total: number;
+  txCount: number;
+}
+
+export interface DailySpendPoint {
+  date: string;
+  total: number;
+  needs: number;
+  wants: number;
+  invest: number;
+}
+
+export interface ExpenseItemDto {
+  id: string;
+  amount: number;
+  category: string;
+  bucket: string;
+  merchant: string | null;
+  description: string | null;
+  occurredAt: string;
+  createdAt: string;
+}
+
+export interface HabitLogPoint {
+  id: string;
+  habitId: string;
+  value: number;
+  loggedDate: string;
+}
+
+export interface HabitStatusDto {
+  id: string;
+  name: string;
+  unit: string;
+  targetValue: number;
+  cadence: string;
+  windowTotal: number;
+  daysLogged: number;
+  currentStreakDays: number;
+  completionPct: number;
+  recentLogs: HabitLogPoint[];
+}
+
+export interface DashboardOverviewResponse {
+  month: string;
+  currency: string;
+  timezone: string;
+  totalSpent: number;
+  transactionCount: number;
+  budgetProfile: BudgetProfileSummary;
+  buckets: BucketSnapshot[];
+  categories: CategorySpendRow[];
+  dailyTrend: DailySpendPoint[];
+  recentExpenses: ExpenseItemDto[];
+  habits: HabitStatusDto[];
+}
+
+export interface PagedExpensesResponse {
+  totalCount: number;
+  limit: number;
+  offset: number;
+  filteredTotal: number;
+  items: ExpenseItemDto[];
+}
