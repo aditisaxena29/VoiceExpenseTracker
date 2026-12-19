@@ -147,7 +147,7 @@ function normalizeWeeklyReport(raw: Record<string, unknown>, index: number): Wee
     ) ?? 'No text summary recorded for this digest.';
 
   const totalSpent = pickNumber('total_spent', 'totalSpent', 'week_total_spent');
-  const deliveryChannel = pickString('delivery_channel', 'deliveryChannel', 'channel');
+  const deliveryChannel = pickString('deliveredVia', 'delivery_channel', 'deliveryChannel', 'channel');
   const status = pickString('delivery_status', 'deliveryStatus', 'status');
 
   return {
