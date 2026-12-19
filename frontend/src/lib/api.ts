@@ -11,7 +11,10 @@ import type {
   HabitLogPoint, 
   LogHabitRequest, 
   UpdateHabitRequest,
-  AnalyticsQueryResult
+  AnalyticsQueryResult,
+  BudgetProfileSummary, 
+  UpdateBudgetProfileRequest, 
+  WeeklyReportItem
 } from '../types/api';
 
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:5026').replace(/\/+$/, '');
@@ -101,7 +104,86 @@ function normalizeAnalyticsResponse(raw: Record<string, unknown>): AnalyticsQuer
   };
 }
 
+function normalizeWeeklyReport(raw: Record<string, unknown>, index: number): WeeklyReportItem {
+  const pickString = (...keys: string[]): string | null => {
+    for (const k of keys) {
+      const val = raw[k];
+      if (typeof val === 'string' && val.trim().length > 0) return val.trim();
+    }
+    return null;
+  };
+
+  const pickNumber = (...keys: string[]): number | null => {
+    for (const k of keys) {
+      const val = raw[k];
+      if (typeof val === 'number' && Number.isFinite(val)) return val;
+      if (typeof val === 'string' && val.trim() !== '' && Number.isFinite(Number(val))) {
+        return Number(val);
+      }
+    }
+    return null;
+  };
+
+  const id = pickString('id', 'report_id') ?? `report-${index}`;
+  const weekStart = pickString('week_start', 'weekStart', 'period_start', 'periodStart');
+  const weekEnd = pickString('week_end', 'weekEnd', 'period_end', 'periodEnd');
+  const createdAt = pickString('created_at', 'createdAt', 'sent_at', 'sentAt', 'generated_at');
+
+  const summary =
+    pickString(
+      'ai_summary',
+      'aiSummary',
+      'summary_markdown',
+      'summaryMarkdown',
+      'coaching_summary',
+      'coachingSummary',
+      'narrative',
+      'summary',
+      'body_markdown',
+      'bodyMarkdown',
+      'report_markdown',
+      'content',
+      'body',
+    ) ?? 'No text summary recorded for this digest.';
+
+  const totalSpent = pickNumber('total_spent', 'totalSpent', 'week_total_spent');
+  const deliveryChannel = pickString('delivery_channel', 'deliveryChannel', 'channel');
+  const status = pickString('delivery_status', 'deliveryStatus', 'status');
+
+  return {
+    id,
+    weekStart,
+    weekEnd,
+    createdAt,
+    summary,
+    totalSpent,
+    deliveryChannel,
+    status,
+    raw,
+  };
+}
+
 export const api = {
+  getBudgetProfile: () => request<BudgetProfileSummary>('/api/budget/profile'),
+
+  updateBudgetProfile: (payload: UpdateBudgetProfileRequest) =>
+    request<BudgetProfileSummary>('/api/budget/profile', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  getWeeklyReports: async (limit = 20) => {
+    const rawList = await request<Record<string, unknown>[]>(`/api/reports/weekly?limit=${limit}`);
+    return rawList.map(normalizeWeeklyReport);
+  },
+
+  runWeeklyReportNow: () =>
+    request<Record<string, unknown>>('/api/reports/weekly/run', { method: 'POST' }),
+
+  enqueueWeeklyReport: () =>
+    request<Record<string, unknown>>('/api/reports/weekly/enqueue', { method: 'POST' }),
+  
   queryAnalytics: async (question: string) => {
     const raw = await request<Record<string, unknown>>('/api/analytics/query', {
       method: 'POST',
@@ -128,7 +210,7 @@ export const api = {
     const raw = (await res.json()) as Record<string, unknown>;
     return normalizeAnalyticsResponse(raw);
   },
-  
+
   getHealth: () => request<HealthResponse>('/health'),
 
   getOverview: (month?: string) => {

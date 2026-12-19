@@ -101,3 +101,9 @@ public sealed record UpdateHabitRequest(
 public sealed record LogHabitRequest(
     decimal Value,
     DateOnly? LoggedDate = null);
+
+public sealed record UpdateBudgetProfileRequest(
+    decimal MonthlyIncome,
+    int NeedsPct,
+    int WantsPct,
+    int InvestPct);

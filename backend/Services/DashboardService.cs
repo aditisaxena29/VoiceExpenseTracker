@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using Dapper;
 using Npgsql;
 using VoiceTracker.Api.Data;
@@ -26,6 +27,9 @@ public interface IDashboardService
     Task<HabitDefinitionRow?> UpdateHabitAsync(Guid habitId, UpdateHabitRequest request, CancellationToken ct = default);
     Task<HabitLogPoint?> LogHabitAsync(Guid habitId, LogHabitRequest request, CancellationToken ct = default);
     Task<bool> DeleteHabitLogAsync(Guid logId, CancellationToken ct = default);
+    Task<BudgetProfileSummary> GetBudgetProfileAsync(CancellationToken ct = default);
+    Task<BudgetProfileSummary> UpdateBudgetProfileAsync(UpdateBudgetProfileRequest request, CancellationToken ct = default);
+    Task<IReadOnlyList<JsonElement>> GetWeeklyReportsAsync(int limit = 20, CancellationToken ct = default);
 }
 
 public sealed class DashboardService : IDashboardService
@@ -445,6 +449,98 @@ public sealed class DashboardService : IDashboardService
             new { LogId = logId, UserId = user.Id });
 
         return deleted > 0;
+    }
+
+    public async Task<BudgetProfileSummary> GetBudgetProfileAsync(CancellationToken ct = default)
+    {
+        await using var conn = await _db.OpenAppConnectionAsync(ct);
+        var user = await ResolveUserAsync(conn);
+
+        var profile = await conn.QuerySingleOrDefaultAsync<BudgetProfileRecord>(
+            "SELECT * FROM public.budget_profiles WHERE user_id = @UserId;",
+            new { UserId = user.Id });
+
+        return profile is not null
+            ? new BudgetProfileSummary(profile.MonthlyIncome, profile.NeedsPct, profile.WantsPct, profile.InvestPct)
+            : new BudgetProfileSummary(0m, 50, 30, 20);
+    }
+
+    public async Task<BudgetProfileSummary> UpdateBudgetProfileAsync(
+        UpdateBudgetProfileRequest request,
+        CancellationToken ct = default)
+    {
+        if (request.MonthlyIncome < 0m)
+            throw new ArgumentException("Monthly income cannot be negative.");
+
+        if (request.NeedsPct < 0 || request.WantsPct < 0 || request.InvestPct < 0)
+            throw new ArgumentException("Budget percentages cannot be negative.");
+
+        if (request.NeedsPct + request.WantsPct + request.InvestPct != 100)
+            throw new ArgumentException("Needs, Wants, and Invest percentages must sum to exactly 100.");
+
+        await using var conn = await _db.OpenAppConnectionAsync(ct);
+        var user = await ResolveUserAsync(conn);
+
+        var updated = await conn.QuerySingleAsync<BudgetProfileRecord>(
+            """
+            INSERT INTO public.budget_profiles (user_id, monthly_income, needs_pct, wants_pct, invest_pct)
+            VALUES (@UserId, @MonthlyIncome, @NeedsPct, @WantsPct, @InvestPct)
+            ON CONFLICT (user_id) DO UPDATE
+            SET monthly_income = EXCLUDED.monthly_income,
+                needs_pct = EXCLUDED.needs_pct,
+                wants_pct = EXCLUDED.wants_pct,
+                invest_pct = EXCLUDED.invest_pct
+            RETURNING *;
+            """,
+            new
+            {
+                UserId = user.Id,
+                MonthlyIncome = Math.Round(request.MonthlyIncome, 2, MidpointRounding.AwayFromZero),
+                request.NeedsPct,
+                request.WantsPct,
+                request.InvestPct
+            });
+
+        return new BudgetProfileSummary(
+            updated.MonthlyIncome,
+            updated.NeedsPct,
+            updated.WantsPct,
+            updated.InvestPct);
+    }
+
+    public async Task<IReadOnlyList<JsonElement>> GetWeeklyReportsAsync(int limit = 20, CancellationToken ct = default)
+    {
+        using var activity = AppTelemetry.ActivitySource.StartActivity("dashboard.weekly_reports");
+        AppTelemetry.DashboardQueriesCounter.Add(1, new KeyValuePair<string, object?>("endpoint", "weekly_reports"));
+
+        await using var conn = await _db.OpenAppConnectionAsync(ct);
+        var user = await ResolveUserAsync(conn);
+        var safeLimit = Math.Clamp(limit, 1, 52);
+
+        var rawRows = await conn.QueryAsync<string>(
+            """
+            SELECT to_jsonb(r)::text
+            FROM public.weekly_reports r
+            WHERE r.user_id = @UserId
+            ORDER BY COALESCE(
+                to_jsonb(r)->>'week_start',
+                to_jsonb(r)->>'period_start',
+                to_jsonb(r)->>'created_at',
+                to_jsonb(r)->>'sent_at',
+                ''
+            ) DESC
+            LIMIT @Limit;
+            """,
+            new { UserId = user.Id, Limit = safeLimit });
+
+        var list = new List<JsonElement>();
+        foreach (var json in rawRows)
+        {
+            using var doc = JsonDocument.Parse(json);
+            list.Add(doc.RootElement.Clone());
+        }
+
+        return list;
     }
 
     private static async Task<IReadOnlyList<HabitStatusDto>> LoadHabitStatusesAsync(

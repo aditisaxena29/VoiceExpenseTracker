@@ -149,3 +149,22 @@ export interface AnalyticsQueryResult {
   executionMs?: number;
   raw?: Record<string, unknown>;
 }
+
+export interface UpdateBudgetProfileRequest {
+  monthlyIncome: number;
+  needsPct: number;
+  wantsPct: number;
+  investPct: number;
+}
+
+export interface WeeklyReportItem {
+  id: string;
+  weekStart: string | null;
+  weekEnd: string | null;
+  createdAt: string | null;
+  summary: string;
+  totalSpent: number | null;
+  deliveryChannel: string | null;
+  status: string | null;
+  raw: Record<string, unknown>;
+}

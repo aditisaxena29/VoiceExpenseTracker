@@ -7,6 +7,7 @@ import {
   Mic,
   Receipt,
   Sparkles,
+  SlidersHorizontal
 } from 'lucide-react';
 import { api } from '../lib/api';
 
@@ -16,6 +17,7 @@ const NAV_ITEMS = [
   { to: '/habits', label: 'Habits', icon: Flame },
   { to: '/analytics', label: 'AI Analyst', icon: Sparkles },
   { to: '/reports', label: 'Weekly Reports', icon: FileText },
+  { to: '/settings', label: 'Settings', icon: SlidersHorizontal },
 ];
 
 export function Layout() {

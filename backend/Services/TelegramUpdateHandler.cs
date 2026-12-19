@@ -323,16 +323,31 @@ public sealed class TelegramUpdateHandler : ITelegramUpdateHandler
         var spentByBucket = totals.ToDictionary(x => x.Bucket, x => x.Total, StringComparer.OrdinalIgnoreCase);
         var snapshot = _rules.ComputeMonthlyBudget(profile, spentByBucket);
 
+        var splitLabel = profile is not null
+            ? $"{profile.NeedsPct}/{profile.WantsPct}/{profile.InvestPct}"
+            : "50/30/20";
+
         var sb = new StringBuilder();
-        sb.AppendLine($"📅 <b>{nowLocal:MMMM yyyy} · 50/30/20 Snapshot</b>");
+        sb.AppendLine($"📅 <b>{nowLocal:MMMM yyyy} · {splitLabel} Snapshot</b>");
         sb.AppendLine();
-        AppendBudgetSection(sb, snapshot);
+        AppendBudgetSection(sb, snapshot, splitLabel);
         return sb.ToString();
     }
 
-    private static void AppendBudgetSection(StringBuilder sb, IReadOnlyList<BucketSnapshot> snapshots)
+    private static void AppendBudgetSection(
+        StringBuilder sb,
+        IReadOnlyList<BucketSnapshot> snapshots,
+        string? splitLabel = null)
     {
-        sb.AppendLine("📊 <b>This Month (50/30/20)</b>");
+        var resolvedSplit = string.IsNullOrWhiteSpace(splitLabel)
+            ? DeriveSplitLabel(snapshots)
+            : splitLabel;
+
+        var header = string.IsNullOrWhiteSpace(resolvedSplit)
+            ? "📊 <b>This Month's Budget</b>"
+            : $"📊 <b>This Month ({resolvedSplit})</b>";
+
+        sb.AppendLine(header);
         foreach (var b in snapshots)
         {
             var statusIcon = b.IsOverBudget ? "🔴" : b.UtilizationPct >= 80m ? "🟡" : "🟢";
@@ -341,11 +356,31 @@ public sealed class TelegramUpdateHandler : ITelegramUpdateHandler
         }
     }
 
+    private static string? DeriveSplitLabel(IReadOnlyList<BucketSnapshot> snapshots)
+    {
+        var totalBudget = snapshots.Sum(b => b.MonthlyBudget);
+        if (totalBudget <= 0m)
+            return null;
+
+        var byBucket = snapshots.ToDictionary(b => b.Bucket, b => b.MonthlyBudget, StringComparer.OrdinalIgnoreCase);
+        if (byBucket.TryGetValue("needs", out var needs) &&
+            byBucket.TryGetValue("wants", out var wants) &&
+            byBucket.TryGetValue("invest", out var invest))
+        {
+            var n = (int)Math.Round(needs / totalBudget * 100m, MidpointRounding.AwayFromZero);
+            var w = (int)Math.Round(wants / totalBudget * 100m, MidpointRounding.AwayFromZero);
+            var i = (int)Math.Round(invest / totalBudget * 100m, MidpointRounding.AwayFromZero);
+            return $"{n}/{w}/{i}";
+        }
+
+        return null;
+    }
+
     private static string BuildHelpMessage() =>
         """
         👋 <b>VoiceTrackerBot Ready</b>
 
-        <b>Log expenses & habits</b> (voice note or text):
+        <b>Log expenses &amp; habits</b> (voice note or text):
         • <i>"Spent 350 on Swiggy and walked 4 km today"</i>
         • <i>"Paid 1500 electricity bill and invested 5000 in Nifty SIP"</i>
 
@@ -354,8 +389,8 @@ public sealed class TelegramUpdateHandler : ITelegramUpdateHandler
         • <code>/ask Break down my spending by bucket</code>
 
         <b>Commands:</b>
-        • <code>/budget</code> — Instant monthly 50/30/20 status
-        • <code>/ask &lt;question&gt;</code> — Query your expenses & habits
+        • <code>/budget</code> — Instant monthly budget status
+        • <code>/ask &lt;question&gt;</code> — Query your expenses &amp; habits
         • <code>/help</code> — Show this guide
         """;
 
