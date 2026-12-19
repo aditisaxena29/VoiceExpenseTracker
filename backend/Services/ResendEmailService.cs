@@ -24,7 +24,7 @@ public sealed class ResendEmailService : IEmailService
         ILogger<ResendEmailService> logger)
     {
         _http = http;
-        _fromEmail = config["Resend:FromEmail"] ?? "VoiceTracker <onboarding@resend.dev>";
+        _fromEmail = config["Resend:FromEmail"] ?? "LedgerMate <onboarding@resend.dev>";
         _logger = logger;
     }
 

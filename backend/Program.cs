@@ -119,8 +119,7 @@ using (var scope = app.Services.CreateScope())
     {
         try { ist = TimeZoneInfo.FindSystemTimeZoneById("India Standard Time"); }
         catch { ist = TimeZoneInfo.Utc; }
-    }Save that list of key names—you'll translate every : to __ (double underscore) when adding environment variables to your container host (for example, Telegram:BotToken becomes Telegram__BotToken).
-
+    }
     recurringJobs.AddOrUpdate<IWeeklyReportService>(
         "weekly-digest",
         svc => svc.RunScheduledWeeklyDigestsAsync(),

@@ -378,7 +378,7 @@ public sealed class TelegramUpdateHandler : ITelegramUpdateHandler
 
     private static string BuildHelpMessage() =>
         """
-        👋 <b>VoiceTrackerBot Ready</b>
+        👋 <b>LedgerMate Ready</b>
 
         <b>Log expenses &amp; habits</b> (voice note or text):
         • <i>"Spent 350 on Swiggy and walked 4 km today"</i>

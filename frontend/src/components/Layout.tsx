@@ -4,7 +4,7 @@ import {
   FileText,
   Flame,
   LayoutDashboard,
-  Mic,
+  BotMessageSquare ,
   Receipt,
   Sparkles,
   SlidersHorizontal
@@ -44,10 +44,10 @@ export function Layout() {
         <div>
           <div className="flex items-center gap-2.5 px-2 mb-6">
             <div className="h-9 w-9 rounded-xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center text-emerald-400">
-              <Mic className="h-5 w-5" />
+              <BotMessageSquare className="h-5 w-5" />
             </div>
             <div>
-              <h1 className="text-sm font-semibold tracking-tight text-white">VoiceTracker</h1>
+              <h1 className="text-sm font-semibold tracking-tight text-white">LedgerMate</h1>
               <p className="text-xs text-slate-400">Finance &amp; Habits AI</p>
             </div>
           </div>
