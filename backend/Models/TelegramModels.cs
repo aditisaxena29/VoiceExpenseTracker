@@ -19,6 +19,9 @@ public sealed class TelegramMessage
     [JsonPropertyName("chat")]
     public TelegramChat? Chat { get; set; }
 
+    [JsonPropertyName("from")]
+    public TelegramUser? From { get; set; }
+
     [JsonPropertyName("text")]
     public string? Text { get; set; }
 
@@ -37,8 +40,26 @@ public sealed class TelegramChat
     [JsonPropertyName("id")]
     public long Id { get; set; }
 
+    [JsonPropertyName("type")]
+    public string? Type { get; set; }
+
     [JsonPropertyName("first_name")]
     public string? FirstName { get; set; }
+
+    [JsonPropertyName("username")]
+    public string? Username { get; set; }
+}
+
+public sealed class TelegramUser
+{
+    [JsonPropertyName("id")]
+    public long Id { get; set; }
+
+    [JsonPropertyName("first_name")]
+    public string? FirstName { get; set; }
+
+    [JsonPropertyName("username")]
+    public string? Username { get; set; }
 }
 
 public sealed class TelegramVoice

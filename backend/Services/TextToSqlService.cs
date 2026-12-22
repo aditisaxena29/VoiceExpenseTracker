@@ -11,6 +11,11 @@ namespace VoiceTracker.Api.Services;
 
 public interface ITextToSqlService
 {
+    Task<AnalyticsQueryResponse> AskForUserAsync(
+        Guid userId,
+        string question,
+        CancellationToken ct = default);
+
     Task<AnalyticsQueryResponse> AskAsync(
         string question,
         long? telegramChatId = null,
@@ -36,7 +41,6 @@ public sealed class TextToSqlService : ITextToSqlService
     private readonly HttpClient _http;
     private readonly IDbConnectionFactory _db;
     private readonly ISqlSafetyValidator _validator;
-    private readonly IConfiguration _config;
     private readonly ILogger<TextToSqlService> _logger;
     private readonly string[] _models;
 
@@ -53,7 +57,6 @@ public sealed class TextToSqlService : ITextToSqlService
         _http = http;
         _db = db;
         _validator = validator;
-        _config = config;
         _logger = logger;
 
         var primary = config["Gemini:Model"] ?? "gemini-3.5-flash-lite";
@@ -62,15 +65,55 @@ public sealed class TextToSqlService : ITextToSqlService
             .ToArray();
     }
 
+    public async Task<AnalyticsQueryResponse> AskForUserAsync(
+        Guid userId,
+        string question,
+        CancellationToken ct = default)
+    {
+        await using var appConn = await _db.OpenAppConnectionAsync(ct);
+        var user = await appConn.QuerySingleOrDefaultAsync<UserRecord>(
+            "SELECT * FROM public.users WHERE id = @UserId;",
+            new { UserId = userId })
+            ?? throw new UnauthorizedAccessException("User profile not found for authenticated account.");
+
+        return await AskCoreAsync(appConn, user, question, ct);
+    }
+
     public async Task<AnalyticsQueryResponse> AskAsync(
         string question,
         long? telegramChatId = null,
         CancellationToken ct = default)
     {
-        var sw = Stopwatch.StartNew();
+        if (telegramChatId is null)
+            throw new InvalidOperationException("telegramChatId is required; use AskForUserAsync for authenticated web requests.");
 
         await using var appConn = await _db.OpenAppConnectionAsync(ct);
-        var user = await ResolveUserAsync(appConn, telegramChatId);
+        var user = await appConn.QuerySingleOrDefaultAsync<UserRecord>(
+            "SELECT * FROM public.users WHERE telegram_chat_id = @ChatId;",
+            new { ChatId = telegramChatId.Value });
+
+        if (user is null)
+        {
+            return new AnalyticsQueryResponse(
+                Question: question,
+                Answer: "This Telegram account is not linked to a LedgerMate user yet. Sign in on LedgerMate Web and connect Telegram in Settings.",
+                ExecutedSql: null,
+                Status: "rejected",
+                RowCount: 0,
+                Rows: [],
+                ElapsedMs: 0);
+        }
+
+        return await AskCoreAsync(appConn, user, question, ct);
+    }
+
+    private async Task<AnalyticsQueryResponse> AskCoreAsync(
+        NpgsqlConnection appConn,
+        UserRecord user,
+        string question,
+        CancellationToken ct)
+    {
+        var sw = Stopwatch.StartNew();
 
         var schema = await GetViewSchemaAsync(ct);
         if (schema.AllowedViews.Count == 0)
@@ -134,7 +177,7 @@ public sealed class TextToSqlService : ITextToSqlService
         }
 
         // 4. Turn exact database rows into a concise natural-language answer
-        var answer = await SummarizeRowsAsync(question, safeSql, rows, user.Currency, ct);
+        var answer = await SummarizeRowsAsync(question, rows, user.Currency, ct);
 
         sw.Stop();
         await TryWriteAuditAsync(appConn, user.Id, question, safeSql, "completed", rows.Count, sw.ElapsedMilliseconds, null);
@@ -237,7 +280,6 @@ public sealed class TextToSqlService : ITextToSqlService
 
     private async Task<string> SummarizeRowsAsync(
         string question,
-        string executedSql,
         IReadOnlyList<Dictionary<string, object?>> rows,
         string currency,
         CancellationToken ct)
@@ -347,26 +389,6 @@ public sealed class TextToSqlService : ITextToSqlService
         {
             _logger.LogWarning(ex, "Could not write row to public.sql_query_audit.");
         }
-    }
-
-    private async Task<UserRecord> ResolveUserAsync(NpgsqlConnection conn, long? telegramChatId)
-    {
-        var chatId = telegramChatId;
-        if (chatId is null && long.TryParse(_config["Telegram:AllowedChatId"], out var configuredChatId))
-        {
-            chatId = configuredChatId;
-        }
-
-        var user = chatId is not null
-            ? await conn.QuerySingleOrDefaultAsync<UserRecord>(
-                "SELECT * FROM public.users WHERE telegram_chat_id = @ChatId;",
-                new { ChatId = chatId })
-            : null;
-
-        user ??= await conn.QueryFirstOrDefaultAsync<UserRecord>(
-            "SELECT * FROM public.users ORDER BY created_at ASC LIMIT 1;");
-
-        return user ?? throw new InvalidOperationException("No user found in public.users.");
     }
 
     private async Task<string> SendWithFallbackAsync(string jsonPayload, CancellationToken ct)

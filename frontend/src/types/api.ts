@@ -168,3 +168,33 @@ export interface WeeklyReportItem {
   status: string | null;
   raw: Record<string, unknown>;
 }
+
+export interface UserProfileResponse {
+  id: string;
+  email: string;
+  displayName: string;
+  currency: string;
+  timezone: string;
+  weeklyDigestEnabled: boolean;
+  telegramLinked: boolean;
+  telegramUsername: string | null;
+  createdAt: string;
+}
+
+export interface UpdateProfileRequest {
+  displayName: string;
+  timezone: string;
+  weeklyDigestEnabled: boolean;
+}
+
+export interface TelegramLinkStatus {
+  linked: boolean;
+  username: string | null;
+}
+
+export interface GeneratedTelegramLinkCode {
+  code: string;
+  deepLink: string;
+  botUsername: string;
+  expiresAt: string;
+}

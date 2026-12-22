@@ -1,4 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
+using VoiceTracker.Api.Auth;
 using VoiceTracker.Api.Models;
 using VoiceTracker.Api.Services;
 
@@ -6,6 +8,7 @@ namespace VoiceTracker.Api.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[EnableRateLimiting("ai-per-user")]
 public sealed class VoiceController : ControllerBase
 {
     private const long MaxFileBytes = 25 * 1024 * 1024;
@@ -16,11 +19,16 @@ public sealed class VoiceController : ControllerBase
 
     private readonly ITranscriptionService _transcription;
     private readonly IVoiceIngestionService _ingestion;
+    private readonly ICurrentUser _currentUser;
 
-    public VoiceController(ITranscriptionService transcription, IVoiceIngestionService ingestion)
+    public VoiceController(
+        ITranscriptionService transcription,
+        IVoiceIngestionService ingestion,
+        ICurrentUser currentUser)
     {
         _transcription = transcription;
         _ingestion = ingestion;
+        _currentUser = currentUser;
     }
 
     [HttpPost("transcribe")]
@@ -48,9 +56,10 @@ public sealed class VoiceController : ControllerBase
             ? $"web-{Guid.NewGuid():N}"
             : request.ExternalMessageId.Trim();
 
-        var result = await _ingestion.IngestTranscriptAsync(
+        var result = await _ingestion.IngestForUserAsync(
+            userId: _currentUser.UserId,
             transcript: request.Text.Trim(),
-            channel: request.Channel,
+            channel: "web_pwa",
             messageType: "text",
             externalMessageId: externalId,
             ct: ct);
@@ -81,7 +90,8 @@ public sealed class VoiceController : ControllerBase
             ? $"web-audio-{Guid.NewGuid():N}"
             : externalMessageId.Trim();
 
-        var result = await _ingestion.IngestTranscriptAsync(
+        var result = await _ingestion.IngestForUserAsync(
+            userId: _currentUser.UserId,
             transcript: transcription.Transcript,
             channel: "web_pwa",
             messageType: "voice",

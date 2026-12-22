@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Dapper;
+using Hangfire;
 using Npgsql;
 using VoiceTracker.Api.Data;
 using VoiceTracker.Api.Models;
@@ -11,16 +12,18 @@ namespace VoiceTracker.Api.Services;
 
 public interface IWeeklyReportService
 {
-    Task<WeeklyReportSummary> GenerateAndSendAsync(
-        long? telegramChatId = null,
+    Task<WeeklyReportSummary> GenerateAndSendForUserAsync(
+        Guid userId,
         bool sendNotifications = true,
         CancellationToken ct = default);
 
     Task RunScheduledWeeklyDigestsAsync();
 
-    Task<IReadOnlyList<WeeklyReportRecord>> GetRecentReportsAsync(
+    Task SendScheduledDigestForUserAsync(Guid userId);
+
+    Task<IReadOnlyList<WeeklyReportRecord>> GetRecentReportsForUserAsync(
+        Guid userId,
         int limit = 10,
-        long? telegramChatId = null,
         CancellationToken ct = default);
 }
 
@@ -39,8 +42,8 @@ public sealed class WeeklyReportService : IWeeklyReportService
 
     private readonly HttpClient _geminiHttp;
     private readonly IDbConnectionFactory _db;
-    private readonly IEmailService _email;
     private readonly ITelegramBotClient _telegram;
+    private readonly IBackgroundJobClient _jobs;
     private readonly IConfiguration _config;
     private readonly ILogger<WeeklyReportService> _logger;
     private readonly string[] _models;
@@ -48,15 +51,15 @@ public sealed class WeeklyReportService : IWeeklyReportService
     public WeeklyReportService(
         HttpClient geminiHttp,
         IDbConnectionFactory db,
-        IEmailService email,
         ITelegramBotClient telegram,
+        IBackgroundJobClient jobs,
         IConfiguration config,
         ILogger<WeeklyReportService> logger)
     {
         _geminiHttp = geminiHttp;
         _db = db;
-        _email = email;
         _telegram = telegram;
+        _jobs = jobs;
         _config = config;
         _logger = logger;
 
@@ -69,19 +72,75 @@ public sealed class WeeklyReportService : IWeeklyReportService
     public async Task RunScheduledWeeklyDigestsAsync()
     {
         _logger.LogInformation("Hangfire recurring job 'weekly-digest' started.");
-        var report = await GenerateAndSendAsync(telegramChatId: null, sendNotifications: true, CancellationToken.None);
-        _logger.LogInformation(
-            "Hangfire weekly digest completed: ReportId={ReportId}, TotalSpent={Total}, DeliveredVia={DeliveredVia}",
-            report.ReportId, report.TotalSpent, report.DeliveredVia ?? "none");
+
+        await using var conn = await _db.OpenAppConnectionAsync();
+        var userIds = (await conn.QueryAsync<Guid>(
+            """
+            SELECT id
+            FROM public.users
+            WHERE weekly_digest_enabled = TRUE
+              AND telegram_chat_id IS NOT NULL
+            ORDER BY created_at ASC;
+            """)).ToList();
+
+        if (userIds.Count == 0)
+        {
+            _logger.LogInformation("No opted-in Telegram users found for weekly digest.");
+            return;
+        }
+
+        // One Hangfire job per user, staggered by 2s so one failure never blocks others
+        for (var i = 0; i < userIds.Count; i++)
+        {
+            var userId = userIds[i];
+            if (i == 0)
+            {
+                _jobs.Enqueue<IWeeklyReportService>(svc => svc.SendScheduledDigestForUserAsync(userId));
+            }
+            else
+            {
+                _jobs.Schedule<IWeeklyReportService>(
+                    svc => svc.SendScheduledDigestForUserAsync(userId),
+                    TimeSpan.FromSeconds(i * 2));
+            }
+        }
+
+        _logger.LogInformation("Dispatched {Count} per-user weekly digest job(s).", userIds.Count);
     }
 
-    public async Task<WeeklyReportSummary> GenerateAndSendAsync(
-        long? telegramChatId = null,
+    public async Task SendScheduledDigestForUserAsync(Guid userId)
+    {
+        await using var conn = await _db.OpenAppConnectionAsync();
+        var row = await conn.QuerySingleOrDefaultAsync<(bool WeeklyDigestEnabled, long? TelegramChatId)>(
+            """
+            SELECT weekly_digest_enabled, telegram_chat_id
+            FROM public.users
+            WHERE id = @UserId;
+            """,
+            new { UserId = userId });
+
+        if (!row.WeeklyDigestEnabled || row.TelegramChatId is null)
+        {
+            _logger.LogInformation("Skipping scheduled weekly digest for user {UserId} (disabled or unlinked).", userId);
+            return;
+        }
+
+        var report = await GenerateAndSendForUserAsync(userId, sendNotifications: true, CancellationToken.None);
+        _logger.LogInformation(
+            "Scheduled weekly digest finished for user {UserId}: ReportId={ReportId}, TotalSpent={Total}, TelegramSent={TelegramSent}",
+            userId, report.ReportId, report.TotalSpent, report.TelegramSent);
+    }
+
+    public async Task<WeeklyReportSummary> GenerateAndSendForUserAsync(
+        Guid userId,
         bool sendNotifications = true,
         CancellationToken ct = default)
     {
         await using var conn = await _db.OpenAppConnectionAsync(ct);
-        var user = await ResolveUserAsync(conn, telegramChatId);
+        var user = await conn.QuerySingleOrDefaultAsync<UserRecord>(
+            "SELECT * FROM public.users WHERE id = @UserId;",
+            new { UserId = userId })
+            ?? throw new UnauthorizedAccessException("User profile not found for authenticated account.");
 
         var tz = ResolveTimeZone(user.Timezone);
         var localNow = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, tz);
@@ -138,6 +197,7 @@ public sealed class WeeklyReportService : IWeeklyReportService
             FROM public.habits h
             LEFT JOIN public.habit_logs hl
               ON hl.habit_id = h.id
+             AND hl.user_id = @UserId
              AND hl.logged_date >= @WeekStart
              AND hl.logged_date <= @WeekEnd
             WHERE h.user_id = @UserId
@@ -164,54 +224,32 @@ public sealed class WeeklyReportService : IWeeklyReportService
             weekStart, weekEnd, totalSpent, needsSpent, wantsSpent, investSpent,
             habitCompletionPct, profile, topCategories, habits, user.Currency, ct);
 
-        // 6. Save idempotently to public.weekly_reports
+        // 6. Save idempotently to public.weekly_reports (matches uq_user_week_report)
         var reportId = await UpsertWeeklyReportAsync(
             conn, user.Id, weekStart, weekEnd, totalSpent, needsSpent, wantsSpent,
             investSpent, habitCompletionPct, summaryMarkdown, ct);
 
-        // 7. Deliver via Resend (Email) and Telegram
-        var emailSent = false;
-        string? emailError = null;
+        // 7. Deliver strictly via Telegram
         var telegramSent = false;
         string? deliveredVia = null;
 
-        if (sendNotifications)
+        if (sendNotifications && user.TelegramChatId is not null)
         {
-            var recipient = _config["Resend:ToEmail"];
-            if (string.IsNullOrWhiteSpace(recipient))
-                recipient = user.Email;
-
-            var subject = $"Weekly Money & Habit Digest ({weekStart:dd MMM} – {weekEnd:dd MMM yyyy})";
-            var htmlEmail = BuildEmailHtml(
+            var webBaseUrl = _config["App:WebBaseUrl"]?.Trim().TrimEnd('/');
+            var telegramMsg = BuildTelegramDigestHtml(
                 weekStart, weekEnd, totalSpent, needsSpent, wantsSpent, investSpent,
-                habitCompletionPct, topCategories, habits, summaryMarkdown);
+                habitCompletionPct, topCategories, habits, summaryMarkdown, user.Currency, webBaseUrl);
 
-            (emailSent, emailError) = await _email.SendHtmlAsync(recipient, subject, htmlEmail, ct);
+            var sendResult = await _telegram.SendMessageDetailedAsync(
+                user.TelegramChatId.Value,
+                telegramMsg,
+                replyToMessageId: null,
+                ct);
 
-            if (user.TelegramChatId is not null)
+            if (sendResult.Success)
             {
-                try
-                {
-                    var telegramMsg = BuildTelegramDigestHtml(
-                        weekStart, weekEnd, totalSpent, needsSpent, wantsSpent, investSpent,
-                        habitCompletionPct, summaryMarkdown, emailSent);
-                    await _telegram.SendMessageAsync(user.TelegramChatId.Value, telegramMsg, replyToMessageId: null, ct);
-                    telegramSent = true;
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex, "Weekly report saved, but Telegram notification failed.");
-                }
-            }
-
-            if (emailSent || telegramSent)
-            {
-                deliveredVia = (emailSent, telegramSent) switch
-                {
-                    (true, true) => "both",
-                    (true, false) => "email",
-                    _ => "telegram"
-                };
+                telegramSent = true;
+                deliveredVia = "telegram";
 
                 try
                 {
@@ -220,17 +258,38 @@ public sealed class WeeklyReportService : IWeeklyReportService
                         UPDATE public.weekly_reports
                         SET delivered_via = @DeliveredVia,
                             sent_at = NOW()
-                        WHERE id = @Id;
+                        WHERE id = @Id AND user_id = @UserId;
                         """,
-                        new { Id = reportId, DeliveredVia = deliveredVia });
+                        new { Id = reportId, UserId = user.Id, DeliveredVia = deliveredVia });
                 }
                 catch (Exception ex)
                 {
                     _logger.LogWarning(ex, "Could not update delivered_via/sent_at on public.weekly_reports.");
                 }
             }
+            else if (sendResult.IsBlockedByUser)
+            {
+                _logger.LogWarning(
+                    "User {UserId} blocked the Telegram bot (403); disabling weekly_digest_enabled.",
+                    user.Id);
+                await conn.ExecuteAsync(
+                    """
+                    UPDATE public.users
+                    SET weekly_digest_enabled = FALSE,
+                        updated_at = NOW()
+                    WHERE id = @UserId;
+                    """,
+                    new { UserId = user.Id });
+            }
+            else
+            {
+                _logger.LogWarning(
+                    "Weekly report {ReportId} saved for user {UserId}, but Telegram delivery failed ({StatusCode}).",
+                    reportId, user.Id, sendResult.StatusCode);
+            }
         }
 
+        // Keep EmailSent/EmailError fields populated as false/null for WeeklyReportModels compatibility
         return new WeeklyReportSummary(
             ReportId: reportId,
             WeekStart: weekStart,
@@ -241,21 +300,20 @@ public sealed class WeeklyReportService : IWeeklyReportService
             InvestSpent: investSpent,
             HabitCompletionPct: habitCompletionPct,
             SummaryMarkdown: summaryMarkdown,
-            EmailSent: emailSent,
+            EmailSent: false,
             TelegramSent: telegramSent,
             DeliveredVia: deliveredVia,
-            EmailError: emailError,
+            EmailError: null,
             TopCategories: topCategories,
             Habits: habits);
     }
 
-    public async Task<IReadOnlyList<WeeklyReportRecord>> GetRecentReportsAsync(
+    public async Task<IReadOnlyList<WeeklyReportRecord>> GetRecentReportsForUserAsync(
+        Guid userId,
         int limit = 10,
-        long? telegramChatId = null,
         CancellationToken ct = default)
     {
         await using var conn = await _db.OpenAppConnectionAsync(ct);
-        var user = await ResolveUserAsync(conn, telegramChatId);
 
         var rows = await conn.QueryAsync<WeeklyReportRecord>(
             """
@@ -270,7 +328,7 @@ public sealed class WeeklyReportService : IWeeklyReportService
             ORDER BY week_start DESC, created_at DESC
             LIMIT @Limit;
             """,
-            new { UserId = user.Id, Limit = Math.Clamp(limit, 1, 52) });
+            new { UserId = userId, Limit = Math.Clamp(limit, 1, 52) });
 
         return rows.ToList();
     }
@@ -302,7 +360,7 @@ public sealed class WeeklyReportService : IWeeklyReportService
         return Math.Round(scores.Average() * 100m, 1, MidpointRounding.AwayFromZero);
     }
 
-    private async Task<Guid> UpsertWeeklyReportAsync(
+    private static async Task<Guid> UpsertWeeklyReportAsync(
         NpgsqlConnection conn,
         Guid userId,
         DateOnly weekStart,
@@ -315,74 +373,37 @@ public sealed class WeeklyReportService : IWeeklyReportService
         string summaryMarkdown,
         CancellationToken ct)
     {
-        await using var tx = await conn.BeginTransactionAsync(ct);
-
-        var weekStartDate = weekStart.ToDateTime(TimeOnly.MinValue);
-        var weekEndDate = weekEnd.ToDateTime(TimeOnly.MinValue);
-
-        var existingId = await conn.QuerySingleOrDefaultAsync<Guid?>(
+        var cmd = new CommandDefinition(
             """
-            SELECT id FROM public.weekly_reports
-            WHERE user_id = @UserId AND week_start = @WeekStart AND week_end = @WeekEnd
-            LIMIT 1;
+            INSERT INTO public.weekly_reports
+                (user_id, week_start, week_end, total_spent, needs_spent, wants_spent, invest_spent, habit_completion_pct, summary_markdown)
+            VALUES
+                (@UserId, @WeekStart, @WeekEnd, @TotalSpent, @NeedsSpent, @WantsSpent, @InvestSpent, @HabitCompletionPct, @SummaryMarkdown)
+            ON CONFLICT (user_id, week_start) DO UPDATE
+            SET week_end = EXCLUDED.week_end,
+                total_spent = EXCLUDED.total_spent,
+                needs_spent = EXCLUDED.needs_spent,
+                wants_spent = EXCLUDED.wants_spent,
+                invest_spent = EXCLUDED.invest_spent,
+                habit_completion_pct = EXCLUDED.habit_completion_pct,
+                summary_markdown = EXCLUDED.summary_markdown
+            RETURNING id;
             """,
-            new { UserId = userId, WeekStart = weekStartDate, WeekEnd = weekEndDate },
-            transaction: tx);
+            new
+            {
+                UserId = userId,
+                WeekStart = weekStart.ToDateTime(TimeOnly.MinValue),
+                WeekEnd = weekEnd.ToDateTime(TimeOnly.MinValue),
+                TotalSpent = totalSpent,
+                NeedsSpent = needsSpent,
+                WantsSpent = wantsSpent,
+                InvestSpent = investSpent,
+                HabitCompletionPct = habitCompletionPct,
+                SummaryMarkdown = summaryMarkdown
+            },
+            cancellationToken: ct);
 
-        Guid reportId;
-        if (existingId is not null)
-        {
-            reportId = existingId.Value;
-            await conn.ExecuteAsync(
-                """
-                UPDATE public.weekly_reports
-                SET total_spent = @TotalSpent,
-                    needs_spent = @NeedsSpent,
-                    wants_spent = @WantsSpent,
-                    invest_spent = @InvestSpent,
-                    habit_completion_pct = @HabitCompletionPct,
-                    summary_markdown = @SummaryMarkdown
-                WHERE id = @Id;
-                """,
-                new
-                {
-                    Id = reportId,
-                    TotalSpent = totalSpent,
-                    NeedsSpent = needsSpent,
-                    WantsSpent = wantsSpent,
-                    InvestSpent = investSpent,
-                    HabitCompletionPct = habitCompletionPct,
-                    SummaryMarkdown = summaryMarkdown
-                },
-                transaction: tx);
-        }
-        else
-        {
-            reportId = await conn.ExecuteScalarAsync<Guid>(
-                """
-                INSERT INTO public.weekly_reports
-                    (user_id, week_start, week_end, total_spent, needs_spent, wants_spent, invest_spent, habit_completion_pct, summary_markdown)
-                VALUES
-                    (@UserId, @WeekStart, @WeekEnd, @TotalSpent, @NeedsSpent, @WantsSpent, @InvestSpent, @HabitCompletionPct, @SummaryMarkdown)
-                RETURNING id;
-                """,
-                new
-                {
-                    UserId = userId,
-                    WeekStart = weekStartDate,
-                    WeekEnd = weekEndDate,
-                    TotalSpent = totalSpent,
-                    NeedsSpent = needsSpent,
-                    WantsSpent = wantsSpent,
-                    InvestSpent = investSpent,
-                    HabitCompletionPct = habitCompletionPct,
-                    SummaryMarkdown = summaryMarkdown
-                },
-                transaction: tx);
-        }
-
-        await tx.CommitAsync(ct);
-        return reportId;
+        return await conn.ExecuteScalarAsync<Guid>(cmd);
     }
 
     private async Task<string> GenerateSummaryMarkdownAsync(
@@ -399,12 +420,16 @@ public sealed class WeeklyReportService : IWeeklyReportService
         string currency,
         CancellationToken ct)
     {
+        var targetSplit = profile is null
+            ? "50/30/20"
+            : $"{profile.NeedsPct}/{profile.WantsPct}/{profile.InvestPct}";
+
         var statsJson = JsonSerializer.Serialize(new
         {
             window = $"{weekStart:yyyy-MM-dd} to {weekEnd:yyyy-MM-dd}",
             currency,
             monthlyIncome = profile?.MonthlyIncome,
-            targetSplit = profile is null ? "50/30/20" : $"{profile.NeedsPct}/{profile.WantsPct}/{profile.InvestPct}",
+            targetSplit,
             totalSpent,
             needsSpent,
             wantsSpent,
@@ -414,13 +439,17 @@ public sealed class WeeklyReportService : IWeeklyReportService
             habits
         });
 
-        var systemPrompt = """
+        var currencyNote = string.Equals(currency?.Trim(), "INR", StringComparison.OrdinalIgnoreCase)
+            ? "Format INR amounts with ₹."
+            : $"Format monetary amounts in {currency?.Trim() ?? "INR"}.";
+
+        var systemPrompt = $"""
             You write a crisp, practical weekly personal finance and habit coaching summary.
             Rules:
             - Output 4 to 5 concise bullet points in plain Markdown (using '- ' bullets and **bold** for key figures).
             - Use ONLY the exact numbers provided in the JSON stats. Never invent or recalculate figures.
-            - Format INR amounts with ₹.
-            - Cover: (1) spending split vs 50/30/20 pace, (2) top spending driver, (3) habit momentum, and (4) one concrete action for next week.
+            - {currencyNote}
+            - Cover: (1) spending split vs {targetSplit} pace, (2) top spending driver, (3) habit momentum, and (4) one concrete action for next week.
             - No greeting, no closing fluff, no code fences.
             """;
 
@@ -439,120 +468,9 @@ public sealed class WeeklyReportService : IWeeklyReportService
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Gemini weekly summary failed; falling back to deterministic summary.");
-            return $"- **Total Logged:** ₹{totalSpent:N0} (Needs ₹{needsSpent:N0}, Wants ₹{wantsSpent:N0}, Invest ₹{investSpent:N0})\n" +
+            return $"- **Total Logged:** {FormatMoneyPlain(totalSpent, currency)} (Needs {FormatMoneyPlain(needsSpent, currency)}, Wants {FormatMoneyPlain(wantsSpent, currency)}, Invest {FormatMoneyPlain(investSpent, currency)})\n" +
                    $"- **Habit Completion:** {habitCompletionPct:0.#}% across {habits.Count} active habit(s).";
         }
-    }
-
-    private static string BuildEmailHtml(
-        DateOnly weekStart,
-        DateOnly weekEnd,
-        decimal totalSpent,
-        decimal needsSpent,
-        decimal wantsSpent,
-        decimal investSpent,
-        decimal habitCompletionPct,
-        IReadOnlyList<CategorySpendRow> topCategories,
-        IReadOnlyList<HabitWeeklyRow> habits,
-        string summaryMarkdown)
-    {
-        var categoryRows = new StringBuilder();
-        foreach (var c in topCategories)
-        {
-            categoryRows.Append(
-                $"<tr><td style='padding:8px 12px;border-bottom:1px solid #e5e7eb;'>{Encode(c.Category)}</td>" +
-                $"<td style='padding:8px 12px;border-bottom:1px solid #e5e7eb;text-transform:capitalize;'>{Encode(c.Bucket)}</td>" +
-                $"<td style='padding:8px 12px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:600;'>₹{c.Total:N0}</td></tr>");
-        }
-
-        var habitRows = new StringBuilder();
-        foreach (var h in habits)
-        {
-            habitRows.Append(
-                $"<tr><td style='padding:8px 12px;border-bottom:1px solid #e5e7eb;'>{Encode(h.HabitName)}</td>" +
-                $"<td style='padding:8px 12px;border-bottom:1px solid #e5e7eb;text-align:right;'>{h.TotalValue:0.##} {Encode(h.Unit)}</td>" +
-                $"<td style='padding:8px 12px;border-bottom:1px solid #e5e7eb;text-align:right;'>{h.DaysLogged} / 7 days</td></tr>");
-        }
-
-        var summaryItems = new StringBuilder();
-        foreach (var line in summaryMarkdown.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            var cleaned = line.TrimStart('-', '*', '•', ' ');
-            summaryItems.Append($"<li style='margin-bottom:8px;line-height:1.5;'>{FormatBoldToHtml(cleaned)}</li>");
-        }
-
-        return $$"""
-            <!DOCTYPE html>
-            <html>
-            <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f9fafb;color:#111827;padding:24px;">
-              <div style="max-width:620px;margin:0 auto;background:#ffffff;border:1px solid #e5e7eb;border-radius:12px;overflow:hidden;">
-                <div style="background:#111827;color:#ffffff;padding:20px 24px;">
-                  <h2 style="margin:0;font-size:20px;">Weekly Money &amp; Habit Digest</h2>
-                  <p style="margin:6px 0 0;color:#d1d5db;font-size:13px;">{{weekStart:dd MMM yyyy}} – {{weekEnd:dd MMM yyyy}}</p>
-                </div>
-
-                <div style="padding:24px;">
-                  <table style="width:100%;border-collapse:collapse;margin-bottom:20px;">
-                    <tr>
-                      <td style="padding:12px;background:#f3f4f6;border-radius:8px;text-align:center;">
-                        <div style="font-size:12px;color:#6b7280;">Total</div>
-                        <div style="font-size:18px;font-weight:700;">₹{{totalSpent:N0}}</div>
-                      </td>
-                      <td style="width:8px;"></td>
-                      <td style="padding:12px;background:#ecfdf5;border-radius:8px;text-align:center;">
-                        <div style="font-size:12px;color:#047857;">Needs</div>
-                        <div style="font-size:18px;font-weight:700;color:#065f46;">₹{{needsSpent:N0}}</div>
-                      </td>
-                      <td style="width:8px;"></td>
-                      <td style="padding:12px;background:#fef3c7;border-radius:8px;text-align:center;">
-                        <div style="font-size:12px;color:#b45309;">Wants</div>
-                        <div style="font-size:18px;font-weight:700;color:#92400e;">₹{{wantsSpent:N0}}</div>
-                      </td>
-                      <td style="width:8px;"></td>
-                      <td style="padding:12px;background:#eff6ff;border-radius:8px;text-align:center;">
-                        <div style="font-size:12px;color:#1d4ed8;">Invest</div>
-                        <div style="font-size:18px;font-weight:700;color:#1e40af;">₹{{investSpent:N0}}</div>
-                      </td>
-                    </tr>
-                  </table>
-
-                  <h3 style="margin:0 0 10px;font-size:15px;">AI Weekly Highlights</h3>
-                  <ul style="padding-left:20px;margin:0 0 22px;color:#374151;font-size:14px;">
-                    {{summaryItems}}
-                  </ul>
-
-                  <h3 style="margin:0 0 8px;font-size:15px;">Top Spending Categories</h3>
-                  <table style="width:100%;border-collapse:collapse;font-size:14px;margin-bottom:22px;">
-                    <thead>
-                      <tr style="background:#f9fafb;text-align:left;color:#6b7280;">
-                        <th style="padding:8px 12px;">Category</th>
-                        <th style="padding:8px 12px;">Bucket</th>
-                        <th style="padding:8px 12px;text-align:right;">Amount</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {{(categoryRows.Length > 0 ? categoryRows.ToString() : "<tr><td colspan='3' style='padding:10px 12px;color:#6b7280;'>No expenses logged this week.</td></tr>")}}
-                    </tbody>
-                  </table>
-
-                  <h3 style="margin:0 0 8px;font-size:15px;">Habits ({{habitCompletionPct:0.#}}% Completion)</h3>
-                  <table style="width:100%;border-collapse:collapse;font-size:14px;">
-                    <thead>
-                      <tr style="background:#f9fafb;text-align:left;color:#6b7280;">
-                        <th style="padding:8px 12px;">Habit</th>
-                        <th style="padding:8px 12px;text-align:right;">Total</th>
-                        <th style="padding:8px 12px;text-align:right;">Consistency</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {{(habitRows.Length > 0 ? habitRows.ToString() : "<tr><td colspan='3' style='padding:10px 12px;color:#6b7280;'>No active habits tracked yet.</td></tr>")}}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </body>
-            </html>
-            """;
     }
 
     private static string BuildTelegramDigestHtml(
@@ -563,39 +481,55 @@ public sealed class WeeklyReportService : IWeeklyReportService
         decimal wantsSpent,
         decimal investSpent,
         decimal habitCompletionPct,
+        IReadOnlyList<CategorySpendRow> topCategories,
+        IReadOnlyList<HabitWeeklyRow> habits,
         string summaryMarkdown,
-        bool emailSent)
+        string currency,
+        string? webBaseUrl)
     {
         var sb = new StringBuilder();
-        sb.AppendLine($"🗓️ <b>Weekly Digest ({weekStart:dd MMM} – {weekEnd:dd MMM})</b>");
-        sb.AppendLine($"💸 <b>Total:</b> ₹{totalSpent:N0} · Needs ₹{needsSpent:N0} · Wants ₹{wantsSpent:N0} · Invest ₹{investSpent:N0}");
-        sb.AppendLine($"🔥 <b>Habit Consistency:</b> {habitCompletionPct:0.#}%");
+        sb.AppendLine($"🗓️ <b>Weekly Digest ({weekStart:dd MMM} – {weekEnd:dd MMM yyyy})</b>");
         sb.AppendLine();
-        sb.AppendLine(FormatBoldToHtml(summaryMarkdown));
-        if (emailSent)
+        sb.AppendLine($"💸 <b>Total Spent:</b> {FormatMoneyHtml(totalSpent, currency)}");
+        sb.AppendLine($"• Needs: {FormatMoneyHtml(needsSpent, currency)} · Wants: {FormatMoneyHtml(wantsSpent, currency)} · Invest: {FormatMoneyHtml(investSpent, currency)}");
+        sb.AppendLine($"🔥 <b>Habit Consistency:</b> {habitCompletionPct:0.#}%");
+
+        if (topCategories.Count > 0)
         {
             sb.AppendLine();
-            sb.AppendLine("📧 <i>Full HTML report also sent to your email.</i>");
+            sb.AppendLine("🏷️ <b>Top Categories</b>");
+            foreach (var c in topCategories.Take(5))
+            {
+                sb.AppendLine($"• {Encode(c.Category)} <code>[{Encode(c.Bucket)}]</code>: {FormatMoneyHtml(c.Total, currency)}");
+            }
         }
+
+        if (habits.Count > 0)
+        {
+            sb.AppendLine();
+            sb.AppendLine("✅ <b>Habits This Week</b>");
+            foreach (var h in habits.Take(8))
+            {
+                sb.AppendLine($"• {Encode(h.HabitName)}: <b>{h.TotalValue:0.##} {Encode(h.Unit)}</b> ({h.DaysLogged}/7 days)");
+            }
+        }
+
+        sb.AppendLine();
+        sb.AppendLine("✨ <b>AI Highlights</b>");
+        foreach (var line in summaryMarkdown.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var cleaned = line.TrimStart('-', '*', '•', ' ');
+            sb.AppendLine($"• {FormatBoldToHtml(cleaned)}");
+        }
+
+        if (!string.IsNullOrWhiteSpace(webBaseUrl) &&
+            webBaseUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            sb.AppendLine();
+            sb.AppendLine($"📊 <a href=\"{Encode(webBaseUrl)}\">Open LedgerMate Dashboard</a>");
+        }
+
         return sb.ToString();
-    }
-
-    private async Task<UserRecord> ResolveUserAsync(NpgsqlConnection conn, long? telegramChatId)
-    {
-        var chatId = telegramChatId;
-        if (chatId is null && long.TryParse(_config["Telegram:AllowedChatId"], out var configuredChatId))
-            chatId = configuredChatId;
-
-        var user = chatId is not null
-            ? await conn.QuerySingleOrDefaultAsync<UserRecord>(
-                "SELECT * FROM public.users WHERE telegram_chat_id = @ChatId;",
-                new { ChatId = chatId })
-            : null;
-
-        user ??= await conn.QueryFirstOrDefaultAsync<UserRecord>(
-            "SELECT * FROM public.users ORDER BY created_at ASC LIMIT 1;");
-
-        return user ?? throw new InvalidOperationException("No user found in public.users.");
     }
 
     private async Task<string> SendWithFallbackAsync(string jsonPayload, CancellationToken ct)
@@ -649,6 +583,15 @@ public sealed class WeeklyReportService : IWeeklyReportService
             ? throw new InvalidOperationException("Gemini response contained empty candidate text.")
             : text.Trim();
     }
+
+    private static string FormatMoneyPlain(decimal amount, string? currency)
+    {
+        var code = string.IsNullOrWhiteSpace(currency) ? "INR" : currency.Trim().ToUpperInvariant();
+        return code == "INR" ? $"₹{amount:N0}" : $"{code} {amount:N0}";
+    }
+
+    private static string FormatMoneyHtml(decimal amount, string? currency) =>
+        Encode(FormatMoneyPlain(amount, currency));
 
     private static string Encode(string? value) => WebUtility.HtmlEncode(value ?? string.Empty);
 

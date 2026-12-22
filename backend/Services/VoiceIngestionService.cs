@@ -8,6 +8,14 @@ namespace VoiceTracker.Api.Services;
 
 public interface IVoiceIngestionService
 {
+    Task<IngestionResult> IngestForUserAsync(
+        Guid userId,
+        string transcript,
+        string channel,
+        string messageType,
+        string externalMessageId,
+        CancellationToken ct = default);
+
     Task<IngestionResult> IngestTranscriptAsync(
         string transcript,
         string channel,
@@ -22,21 +30,35 @@ public sealed class VoiceIngestionService : IVoiceIngestionService
     private readonly IDbConnectionFactory _db;
     private readonly IExtractionService _extractor;
     private readonly IFinancialRulesEngine _rules;
-    private readonly IConfiguration _config;
     private readonly ILogger<VoiceIngestionService> _logger;
 
     public VoiceIngestionService(
         IDbConnectionFactory db,
         IExtractionService extractor,
         IFinancialRulesEngine rules,
-        IConfiguration config,
         ILogger<VoiceIngestionService> logger)
     {
         _db = db;
         _extractor = extractor;
         _rules = rules;
-        _config = config;
         _logger = logger;
+    }
+
+    public async Task<IngestionResult> IngestForUserAsync(
+        Guid userId,
+        string transcript,
+        string channel,
+        string messageType,
+        string externalMessageId,
+        CancellationToken ct = default)
+    {
+        await using var conn = await _db.OpenAppConnectionAsync(ct);
+        var user = await conn.QuerySingleOrDefaultAsync<UserRecord>(
+            "SELECT * FROM public.users WHERE id = @UserId;",
+            new { UserId = userId })
+            ?? throw new UnauthorizedAccessException("User profile not found for authenticated account.");
+
+        return await IngestCoreAsync(conn, user, transcript, channel, messageType, externalMessageId, ct);
     }
 
     public async Task<IngestionResult> IngestTranscriptAsync(
@@ -47,18 +69,35 @@ public sealed class VoiceIngestionService : IVoiceIngestionService
         long? telegramChatId = null,
         CancellationToken ct = default)
     {
+        if (telegramChatId is null)
+            throw new InvalidOperationException("telegramChatId is required; use IngestForUserAsync for authenticated web requests.");
+
         await using var conn = await _db.OpenAppConnectionAsync(ct);
+        var user = await conn.QuerySingleOrDefaultAsync<UserRecord>(
+            "SELECT * FROM public.users WHERE telegram_chat_id = @ChatId;",
+            new { ChatId = telegramChatId.Value })
+            ?? throw new UnauthorizedAccessException("This Telegram account is not linked to a LedgerMate user.");
 
-        var user = await ResolveUserAsync(conn, telegramChatId);
+        return await IngestCoreAsync(conn, user, transcript, channel, messageType, externalMessageId, ct);
+    }
 
-        // 1. Idempotency gate: ignore already-processed external_message_id
+    private async Task<IngestionResult> IngestCoreAsync(
+        NpgsqlConnection conn,
+        UserRecord user,
+        string transcript,
+        string channel,
+        string messageType,
+        string externalMessageId,
+        CancellationToken ct)
+    {
+        // 1. Per-user idempotency gate matching uq_inbound_user_channel_ext_id
         var insertedMessageId = await conn.ExecuteScalarAsync<Guid?>(
             """
             INSERT INTO public.inbound_messages
                 (user_id, channel, external_message_id, message_type, transcript, status)
             VALUES
                 (@UserId, @Channel, @ExternalMessageId, @MessageType, @Transcript, 'transcribed')
-            ON CONFLICT (channel, external_message_id) DO NOTHING
+            ON CONFLICT (user_id, channel, external_message_id) DO NOTHING
             RETURNING id;
             """,
             new
@@ -73,8 +112,14 @@ public sealed class VoiceIngestionService : IVoiceIngestionService
         if (insertedMessageId is null)
         {
             var existingId = await conn.ExecuteScalarAsync<Guid>(
-                "SELECT id FROM public.inbound_messages WHERE channel = @Channel AND external_message_id = @ExternalMessageId;",
-                new { Channel = channel, ExternalMessageId = externalMessageId });
+                """
+                SELECT id
+                FROM public.inbound_messages
+                WHERE user_id = @UserId
+                  AND channel = @Channel
+                  AND external_message_id = @ExternalMessageId;
+                """,
+                new { UserId = user.Id, Channel = channel, ExternalMessageId = externalMessageId });
 
             var existingBudget = await LoadMonthlyBudgetSnapshotAsync(conn, user);
             return new IngestionResult(
@@ -183,9 +228,9 @@ public sealed class VoiceIngestionService : IVoiceIngestionService
                 SET llm_raw_output = CAST(@LlmRawOutput AS jsonb),
                     status = @Status,
                     processed_at = NOW()
-                WHERE id = @Id;
+                WHERE id = @Id AND user_id = @UserId;
                 """,
-                new { Id = messageId, LlmRawOutput = extraction.RawJson, Status = finalStatus },
+                new { Id = messageId, UserId = user.Id, LlmRawOutput = extraction.RawJson, Status = finalStatus },
                 tx);
 
             await tx.CommitAsync(ct);
@@ -210,32 +255,11 @@ public sealed class VoiceIngestionService : IVoiceIngestionService
                 """
                 UPDATE public.inbound_messages
                 SET status = 'failed', error_detail = @ErrorDetail, processed_at = NOW()
-                WHERE id = @Id;
+                WHERE id = @Id AND user_id = @UserId;
                 """,
-                new { Id = messageId, ErrorDetail = ex.Message });
+                new { Id = messageId, UserId = user.Id, ErrorDetail = ex.Message });
             throw;
         }
-    }
-
-    private async Task<UserRecord> ResolveUserAsync(NpgsqlConnection conn, long? telegramChatId)
-    {
-        var chatId = telegramChatId;
-        if (chatId is null && long.TryParse(_config["Telegram:AllowedChatId"], out var configuredChatId))
-        {
-            chatId = configuredChatId;
-        }
-
-        var user = chatId is not null
-            ? await conn.QuerySingleOrDefaultAsync<UserRecord>(
-                "SELECT * FROM public.users WHERE telegram_chat_id = @ChatId;",
-                new { ChatId = chatId })
-            : null;
-
-        user ??= await conn.QueryFirstOrDefaultAsync<UserRecord>(
-            "SELECT * FROM public.users ORDER BY created_at ASC LIMIT 1;");
-
-        return user ?? throw new InvalidOperationException(
-            "No user found in public.users. Run Step 1 seed SQL in Supabase first.");
     }
 
     private async Task<IReadOnlyList<BucketSnapshot>> LoadMonthlyBudgetSnapshotAsync(

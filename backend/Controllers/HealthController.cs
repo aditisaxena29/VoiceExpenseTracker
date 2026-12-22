@@ -1,11 +1,13 @@
 using Dapper;
 using Microsoft.AspNetCore.Mvc;
 using VoiceTracker.Api.Data;
+using Microsoft.AspNetCore.Authorization;
 
 namespace VoiceTracker.Api.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[AllowAnonymous]
 public sealed class HealthController : ControllerBase
 {
     private readonly IDbConnectionFactory _db;

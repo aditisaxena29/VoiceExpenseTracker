@@ -1,3 +1,4 @@
+import { supabase } from './supabase';
 import type {
   DashboardOverviewResponse,
   ExpenseItemDto,
@@ -6,29 +7,68 @@ import type {
   PagedExpensesResponse,
   UpdateExpenseRequest,
   VoiceUploadResponse,
-  CreateHabitRequest, 
-  HabitDefinitionDto, 
-  HabitLogPoint, 
-  LogHabitRequest, 
+  CreateHabitRequest,
+  HabitDefinitionDto,
+  HabitLogPoint,
+  LogHabitRequest,
   UpdateHabitRequest,
   AnalyticsQueryResult,
-  BudgetProfileSummary, 
-  UpdateBudgetProfileRequest, 
-  WeeklyReportItem
+  BudgetProfileSummary,
+  UpdateBudgetProfileRequest,
+  WeeklyReportItem,
+  UserProfileResponse,
+  UpdateProfileRequest,
+  TelegramLinkStatus,
+  GeneratedTelegramLinkCode,
 } from '../types/api';
 
 const BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:5026').replace(/\/+$/, '');
 const VOICE_UPLOAD_PATH = import.meta.env.VITE_VOICE_UPLOAD_PATH ?? '/api/voice/ingest-audio';
 const VOICE_FIELD_NAME = import.meta.env.VITE_VOICE_FIELD_NAME ?? 'audio';
 
+async function getAccessToken(): Promise<string> {
+  const { data, error } = await supabase.auth.getSession();
+  const token = data.session?.access_token;
+  if (error || !token) {
+    throw new Error('Your session is missing or expired. Please sign in again.');
+  }
+  return token;
+}
+
+async function authorizedFetch(path: string, init?: RequestInit): Promise<Response> {
+  const sendWithToken = async (token: string) => {
+    const headers = new Headers(init?.headers);
+    headers.set('Authorization', `Bearer ${token}`);
+    if (!headers.has('Accept')) {
+      headers.set('Accept', 'application/json');
+    }
+    return fetch(`${BASE_URL}${path}`, {
+      ...init,
+      headers,
+    });
+  };
+
+  let res = await sendWithToken(await getAccessToken());
+
+  if (res.status === 401) {
+    const { data: refreshed, error: refreshError } = await supabase.auth.refreshSession();
+    const nextToken = refreshed.session?.access_token;
+
+    if (!refreshError && nextToken) {
+      res = await sendWithToken(nextToken);
+    }
+
+    if (res.status === 401) {
+      await supabase.auth.signOut().catch(() => {});
+      throw new Error('Session expired. Please sign in again.');
+    }
+  }
+
+  return res;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${BASE_URL}${path}`, {
-    ...init,
-    headers: {
-      Accept: 'application/json',
-      ...(init?.headers ?? {}),
-    },
-  });
+  const res = await authorizedFetch(path, init);
 
   if (!res.ok) {
     const text = await res.text().catch(() => '');
@@ -164,6 +204,41 @@ function normalizeWeeklyReport(raw: Record<string, unknown>, index: number): Wee
 }
 
 export const api = {
+  getHealth: async (): Promise<HealthResponse> => {
+    const res = await fetch(`${BASE_URL}/health`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`API ${res.status}: ${text || res.statusText}`);
+    }
+    return (await res.json()) as HealthResponse;
+  },
+
+  getProfile: () => request<UserProfileResponse>('/api/profile'),
+
+  updateProfile: (payload: UpdateProfileRequest) =>
+    request<UserProfileResponse>('/api/profile', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  clearAccountData: () =>
+    request<void>('/api/profile', { method: 'DELETE' }),
+
+  getTelegramStatus: () => request<TelegramLinkStatus>('/api/telegram/status'),
+
+  createTelegramLinkCode: () =>
+    request<GeneratedTelegramLinkCode>('/api/telegram/link-code', {
+      method: 'POST',
+    }),
+
+  unlinkTelegram: () =>
+    request<{ linked: boolean; wasLinked: boolean }>('/api/telegram/unlink', {
+      method: 'POST',
+    }),
+
   getBudgetProfile: () => request<BudgetProfileSummary>('/api/budget/profile'),
 
   updateBudgetProfile: (payload: UpdateBudgetProfileRequest) =>
@@ -183,7 +258,7 @@ export const api = {
 
   enqueueWeeklyReport: () =>
     request<Record<string, unknown>>('/api/reports/weekly/enqueue', { method: 'POST' }),
-  
+
   queryAnalytics: async (question: string) => {
     const raw = await request<Record<string, unknown>>('/api/analytics/query', {
       method: 'POST',
@@ -197,7 +272,7 @@ export const api = {
     const form = new FormData();
     form.append('audio', audio, audio instanceof File ? audio.name : filename);
 
-    const res = await fetch(`${BASE_URL}/api/analytics/query-audio`, {
+    const res = await authorizedFetch('/api/analytics/query-audio', {
       method: 'POST',
       body: form,
     });
@@ -210,8 +285,6 @@ export const api = {
     const raw = (await res.json()) as Record<string, unknown>;
     return normalizeAnalyticsResponse(raw);
   },
-
-  getHealth: () => request<HealthResponse>('/health'),
 
   getOverview: (month?: string) => {
     const qs = month ? `?month=${encodeURIComponent(month)}` : '';
@@ -256,7 +329,7 @@ export const api = {
       ? VOICE_UPLOAD_PATH
       : `/${VOICE_UPLOAD_PATH}`;
 
-    const res = await fetch(`${BASE_URL}${normalizedPath}`, {
+    const res = await authorizedFetch(normalizedPath, {
       method: 'POST',
       body: form,
     });

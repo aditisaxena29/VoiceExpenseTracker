@@ -17,11 +17,11 @@ public sealed class SqlSafetyValidator : ISqlSafetyValidator
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ForbiddenKeywords = new(
-        @"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|EXECUTE|EXEC|CALL|COPY|SET|RESET|SHOW|DO|LOCK|VACUUM|MERGE|INTO|EXPLAIN|ANALYZE|PREPARE|DEALLOCATE|LISTEN|NOTIFY|PG_SLEEP|PG_READ_FILE|PG_LS_DIR|DBLINK|LO_IMPORT|LO_EXPORT|PG_CATALOG|INFORMATION_SCHEMA)\b",
+        @"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|EXECUTE|EXEC|CALL|COPY|SET|SET_CONFIG|CURRENT_SETTING|CURRENT_USER|SESSION_USER|CURRENT_ROLE|CURRENT_SCHEMA|CURRENT_SCHEMAS|RESET|SHOW|DO|LOCK|VACUUM|MERGE|INTO|EXPLAIN|ANALYZE|PREPARE|DEALLOCATE|LISTEN|NOTIFY|PG_[A-Z0-9_]*|DBLINK|LO_IMPORT|LO_EXPORT|INFORMATION_SCHEMA)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ForbiddenBaseTables = new(
-        @"\b(users|inbound_messages|sql_query_audit|expenses|habits|habit_logs|budget_profiles)\b",
+        @"\b(users|telegram_link_codes|inbound_messages|sql_query_audit|expenses|habits|habit_logs|budget_profiles|weekly_reports)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex LimitClauseRegex = new(
@@ -33,24 +33,22 @@ public sealed class SqlSafetyValidator : ISqlSafetyValidator
         if (string.IsNullOrWhiteSpace(rawSql))
             return new SqlValidationResult(false, null, "Generated SQL was empty.");
 
-        // Strip markdown code fences if the model ever wraps SQL despite JSON mode
         var sql = rawSql.Trim();
         if (sql.StartsWith("```", StringComparison.Ordinal))
         {
             sql = Regex.Replace(sql, @"^```(?:sql)?\s*|\s*```$", "", RegexOptions.IgnoreCase).Trim();
         }
 
-        // Allow at most one optional trailing semicolon; reject any embedded semicolons
         sql = sql.TrimEnd(';').Trim();
         if (sql.Contains(';'))
             return new SqlValidationResult(false, null, "Multiple SQL statements are not allowed.");
 
-        // Block SQL comments used to smuggle payloads
         if (sql.Contains("--", StringComparison.Ordinal) ||
             sql.Contains("/*", StringComparison.Ordinal) ||
-            sql.Contains("*/", StringComparison.Ordinal))
+            sql.Contains("*/", StringComparison.Ordinal) ||
+            sql.Contains("$$", StringComparison.Ordinal))
         {
-            return new SqlValidationResult(false, null, "SQL comments are not allowed.");
+            return new SqlValidationResult(false, null, "SQL comments and dollar-quoted blocks are not allowed.");
         }
 
         if (!LeadingSelectOrWith.IsMatch(sql))
@@ -73,7 +71,6 @@ public sealed class SqlSafetyValidator : ISqlSafetyValidator
         if (!referencesAllowedView)
             return new SqlValidationResult(false, null, "Query must target at least one permitted v_* analytics view.");
 
-        // Enforce row limit ceiling
         var limitMatch = LimitClauseRegex.Match(sql);
         if (limitMatch.Success)
         {

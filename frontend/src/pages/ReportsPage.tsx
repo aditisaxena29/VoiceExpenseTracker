@@ -88,7 +88,7 @@ export function ReportsPage() {
         <div>
           <h2 className="text-2xl font-bold tracking-tight text-white">Weekly Digest Archive</h2>
           <p className="text-sm text-slate-400 mt-0.5">
-            AI coaching summaries generated every Sunday at 8:00 PM IST via Hangfire, Telegram, and Resend.
+            AI coaching summaries generated every Sunday at 8:00 PM IST via Hangfire and Telegram.
           </p>
         </div>
 

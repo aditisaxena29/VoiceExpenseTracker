@@ -1,15 +1,35 @@
 ﻿# .NET
-backend/bin/
-backend/obj/
+**/bin/
+**/obj/
+publish/
+out/
 .vs/
+.idea/
 *.user
+*.suo
+appsettings.Local.json
+appsettings.*.local.json
+secrets.json
 
-# Node / React
-frontend/node_modules/
-frontend/dist/
+# Node / React / Vercel
+**/node_modules/
+**/dist/
+.vercel/
+*.tsbuildinfo
 .env
 .env.*
+!.env.example
+*.local
+
+# Certificates, keys & logs
+*.pfx
+*.key
+*.pem
+*.log
+npm-debug.log*
+ngrok.yml
 
 # OS / Editor
+.vscode/
 .DS_Store
 Thumbs.db

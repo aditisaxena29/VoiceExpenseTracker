@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using Dapper;
 using Npgsql;
+using VoiceTracker.Api.Auth;
 using VoiceTracker.Api.Data;
 using VoiceTracker.Api.Models;
 using VoiceTracker.Api.Telemetry;
@@ -36,16 +37,16 @@ public sealed class DashboardService : IDashboardService
 {
     private readonly IDbConnectionFactory _db;
     private readonly IFinancialRulesEngine _rules;
-    private readonly IConfiguration _config;
+    private readonly ICurrentUser _currentUser;
 
     public DashboardService(
         IDbConnectionFactory db,
         IFinancialRulesEngine rules,
-        IConfiguration config)
+        ICurrentUser currentUser)
     {
         _db = db;
         _rules = rules;
-        _config = config;
+        _currentUser = currentUser;
     }
 
     public async Task<DashboardOverviewResponse> GetOverviewAsync(string? month = null, CancellationToken ct = default)
@@ -444,6 +445,7 @@ public sealed class DashboardService : IDashboardService
             USING public.habits h
             WHERE hl.habit_id = h.id
               AND hl.id = @LogId
+              AND hl.user_id = @UserId
               AND h.user_id = @UserId;
             """,
             new { LogId = logId, UserId = user.Id });
@@ -571,6 +573,7 @@ public sealed class DashboardService : IDashboardService
             FROM public.habit_logs hl
             INNER JOIN public.habits h ON h.id = hl.habit_id
             WHERE h.user_id = @UserId
+              AND hl.user_id = @UserId
               AND h.is_active = TRUE
               AND hl.logged_date >= @Lookback
             ORDER BY hl.logged_date DESC;
@@ -652,18 +655,13 @@ public sealed class DashboardService : IDashboardService
 
     private async Task<UserRecord> ResolveUserAsync(NpgsqlConnection conn)
     {
-        UserRecord? user = null;
-        if (long.TryParse(_config["Telegram:AllowedChatId"], out var chatId))
-        {
-            user = await conn.QuerySingleOrDefaultAsync<UserRecord>(
-                "SELECT * FROM public.users WHERE telegram_chat_id = @ChatId;",
-                new { ChatId = chatId });
-        }
+        var userId = _currentUser.UserId;
+        var user = await conn.QuerySingleOrDefaultAsync<UserRecord>(
+            "SELECT * FROM public.users WHERE id = @UserId;",
+            new { UserId = userId });
 
-        user ??= await conn.QueryFirstOrDefaultAsync<UserRecord>(
-            "SELECT * FROM public.users ORDER BY created_at ASC LIMIT 1;");
-
-        return user ?? throw new InvalidOperationException("No user found in public.users.");
+        return user ?? throw new UnauthorizedAccessException(
+            "User profile not found for authenticated account.");
     }
 
     private static TimeZoneInfo ResolveTimeZone(string tzId)

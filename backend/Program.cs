@@ -1,7 +1,13 @@
 using System.Net.Http.Headers;
+using System.Security.Claims;
+using System.Threading.RateLimiting;
 using Dapper;
 using Hangfire;
 using Hangfire.PostgreSql;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.IdentityModel.Tokens;
+using VoiceTracker.Api.Auth;
 using VoiceTracker.Api.Data;
 using VoiceTracker.Api.Services;
 using VoiceTracker.Api.Telemetry;
@@ -20,6 +26,63 @@ builder.AddVoiceTrackerTelemetry();
 
 builder.Services.AddControllers();
 builder.Services.AddOpenApi();
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddScoped<ICurrentUser, CurrentUser>();
+
+var supabaseUrl = builder.Configuration["Supabase:Url"]?.TrimEnd('/')
+    ?? throw new InvalidOperationException("Supabase:Url is missing in configuration.");
+var supabaseIssuer = $"{supabaseUrl}/auth/v1";
+
+builder.Services
+    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        // Fetches OIDC metadata and ECC (P-256) JWKS automatically from /.well-known/openid-configuration
+        options.Authority = supabaseIssuer;
+        options.RequireHttpsMetadata = true;
+        options.MapInboundClaims = false;
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidIssuer = supabaseIssuer,
+            ValidateAudience = true,
+            ValidAudience = "authenticated",
+            ValidateLifetime = true,
+            ValidateIssuerSigningKey = true,
+            ValidAlgorithms = [SecurityAlgorithms.EcdsaSha256],
+            ClockSkew = TimeSpan.FromMinutes(1),
+            NameClaimType = "sub"
+        };
+    });
+
+builder.Services.AddAuthorization(options =>
+{
+    // Fail-closed: every endpoint requires a valid Supabase JWT unless marked [AllowAnonymous]
+    options.FallbackPolicy = new AuthorizationPolicyBuilder()
+        .RequireAuthenticatedUser()
+        .Build();
+});
+
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("ai-per-user", httpContext =>
+    {
+        var partitionKey = httpContext.User.FindFirst("sub")?.Value
+            ?? httpContext.User.FindFirst(ClaimTypes.NameIdentifier)?.Value
+            ?? httpContext.Connection.RemoteIpAddress?.ToString()
+            ?? "anonymous";
+
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey,
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 10,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0
+            });
+    });
+});
 
 var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>()
     ?? ["http://localhost:5173", "http://127.0.0.1:5173"];
@@ -43,6 +106,7 @@ builder.Services.AddSingleton<ISqlSafetyValidator, SqlSafetyValidator>();
 builder.Services.AddScoped<IVoiceIngestionService, VoiceIngestionService>();
 builder.Services.AddScoped<ITelegramUpdateHandler, TelegramUpdateHandler>();
 builder.Services.AddScoped<IDashboardService, DashboardService>();
+builder.Services.AddScoped<ITelegramLinkingService, TelegramLinkingService>();
 
 builder.Services.AddHttpClient<ITranscriptionService, GroqTranscriptionService>(client =>
 {
@@ -67,16 +131,6 @@ Action<HttpClient> configureGemini = client =>
 builder.Services.AddHttpClient<IExtractionService, GeminiExtractionService>(configureGemini);
 builder.Services.AddHttpClient<ITextToSqlService, TextToSqlService>(configureGemini);
 builder.Services.AddHttpClient<IWeeklyReportService, WeeklyReportService>(configureGemini);
-
-builder.Services.AddHttpClient<IEmailService, ResendEmailService>(client =>
-{
-    var resendKey = builder.Configuration["Resend:ApiKey"]
-        ?? throw new InvalidOperationException("Resend:ApiKey is missing in configuration.");
-
-    client.BaseAddress = new Uri("https://api.resend.com/");
-    client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", resendKey);
-    client.Timeout = TimeSpan.FromSeconds(20);
-});
 
 builder.Services.AddHttpClient<ITelegramBotClient, TelegramBotClient>(client =>
 {
@@ -106,7 +160,7 @@ var app = builder.Build();
 
 if (app.Environment.IsDevelopment())
 {
-    app.MapOpenApi();
+    app.MapOpenApi().AllowAnonymous();
     app.UseHangfireDashboard("/hangfire");
 }
 
@@ -131,8 +185,11 @@ if (app.Environment.IsDevelopment() && Environment.GetEnvironmentVariable("ASPNE
 {
     app.UseHttpsRedirection();
 }
+
 app.UseCors("FrontendPolicy");
+app.UseAuthentication();
 app.UseAuthorization();
+app.UseRateLimiter();
 
 app.MapGet("/health", async (IDbConnectionFactory db, CancellationToken ct) =>
 {
@@ -146,7 +203,7 @@ app.MapGet("/health", async (IDbConnectionFactory db, CancellationToken ct) =>
     {
         return Results.Json(new { status = "unhealthy", error = ex.Message }, statusCode: 503);
     }
-});
+}).AllowAnonymous();
 
 app.MapControllers();
 

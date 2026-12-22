@@ -1,4 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
+using VoiceTracker.Api.Auth;
 using VoiceTracker.Api.Models;
 using VoiceTracker.Api.Services;
 
@@ -6,16 +8,22 @@ namespace VoiceTracker.Api.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[EnableRateLimiting("ai-per-user")]
 public sealed class AnalyticsController : ControllerBase
 {
     private const long MaxFileBytes = 25 * 1024 * 1024;
     private readonly ITextToSqlService _analytics;
     private readonly ITranscriptionService _transcription;
+    private readonly ICurrentUser _currentUser;
 
-    public AnalyticsController(ITextToSqlService analytics, ITranscriptionService transcription)
+    public AnalyticsController(
+        ITextToSqlService analytics,
+        ITranscriptionService transcription,
+        ICurrentUser currentUser)
     {
         _analytics = analytics;
         _transcription = transcription;
+        _currentUser = currentUser;
     }
 
     [HttpPost("query")]
@@ -24,7 +32,7 @@ public sealed class AnalyticsController : ControllerBase
         if (string.IsNullOrWhiteSpace(request.Question))
             return BadRequest(new { error = "Question cannot be empty." });
 
-        var result = await _analytics.AskAsync(request.Question.Trim(), ct: ct);
+        var result = await _analytics.AskForUserAsync(_currentUser.UserId, request.Question.Trim(), ct);
         return Ok(result);
     }
 
@@ -43,7 +51,7 @@ public sealed class AnalyticsController : ControllerBase
         if (string.IsNullOrWhiteSpace(transcribed.Transcript))
             return UnprocessableEntity(new { error = "Audio produced an empty transcript." });
 
-        var result = await _analytics.AskAsync(transcribed.Transcript, ct: ct);
+        var result = await _analytics.AskForUserAsync(_currentUser.UserId, transcribed.Transcript, ct);
         return Ok(result);
     }
 
