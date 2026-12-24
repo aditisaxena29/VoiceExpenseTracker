@@ -143,16 +143,59 @@ public sealed class VoiceIngestionService : IVoiceIngestionService
             var payload = extraction.Payload;
 
             var userTz = ResolveTimeZone(user.Timezone);
-            var normalizedExpenses = payload.Expenses
-                .Where(e => e.Amount > 0)
-                .Select(e => _rules.NormalizeExpense(e, payload.Confidence, userTz))
-                .ToList();
+            var hasLlmClarification = !string.IsNullOrWhiteSpace(payload.ClarificationNeeded);
+            var clarificationNotes = new List<string>();
+            if (hasLlmClarification)
+                clarificationNotes.Add(payload.ClarificationNeeded!.Trim());
+
+            var needsClarification = false;
+            var normalizedExpenses = new List<NormalizedExpense>();
+
+            foreach (var e in payload.Expenses)
+            {
+                var resolved = ResolveExpenseAmount(
+                    fallbackAmount: e.Amount,
+                    amountFormula: e.AmountFormula,
+                    rawDescription: e.Description,
+                    itemLabel: e.Description ?? e.Category,
+                    hasExistingClarification: hasLlmClarification);
+
+                if (resolved.Outcome != AmountOutcome.Log)
+                {
+                    if (resolved.Outcome == AmountOutcome.NeedsClarification)
+                        needsClarification = true;
+
+                    if (!string.IsNullOrWhiteSpace(resolved.Note))
+                        clarificationNotes.Add(resolved.Note);
+
+                    continue;
+                }
+
+                var expenseToNormalize = new ExtractedExpenseDto
+                {
+                    Amount = resolved.NetAmount,
+                    AmountFormula = e.AmountFormula,
+                    CalculationNote = e.CalculationNote,
+                    Currency = e.Currency,
+                    Category = e.Category,
+                    Merchant = e.Merchant,
+                    Description = resolved.Description,
+                    BucketHint = e.BucketHint,
+                    OccurredDate = e.OccurredDate
+                };
+
+                normalizedExpenses.Add(_rules.NormalizeExpense(expenseToNormalize, payload.Confidence, userTz));
+            }
 
             var validHabits = payload.Habits
                 .Where(h => !string.IsNullOrWhiteSpace(h.Name) && h.Value > 0)
                 .ToList();
 
-            var finalStatus = payload.Confidence < 0.70 || !string.IsNullOrWhiteSpace(payload.ClarificationNeeded)
+            var combinedClarification = clarificationNotes.Count > 0
+                ? string.Join(" ", clarificationNotes.Distinct(StringComparer.Ordinal))
+                : null;
+
+            var finalStatus = payload.Confidence < 0.70 || hasLlmClarification || needsClarification
                 ? "needs_review"
                 : "completed";
 
@@ -243,7 +286,7 @@ public sealed class VoiceIngestionService : IVoiceIngestionService
                 Status: finalStatus,
                 Transcript: transcript,
                 Confidence: payload.Confidence,
-                ClarificationNeeded: payload.ClarificationNeeded,
+                ClarificationNeeded: combinedClarification,
                 SavedExpenses: normalizedExpenses,
                 SavedHabits: validHabits,
                 MonthlyBudgetSnapshot: budgetSnapshot);
@@ -288,6 +331,70 @@ public sealed class VoiceIngestionService : IVoiceIngestionService
         return _rules.ComputeMonthlyBudget(profile, spentByBucket);
     }
 
+    private static AmountResolution ResolveExpenseAmount(
+        decimal? fallbackAmount,
+        string? amountFormula,
+        string? rawDescription,
+        string? itemLabel,
+        bool hasExistingClarification)
+    {
+        var label = string.IsNullOrWhiteSpace(itemLabel) ? "that expense" : itemLabel.Trim();
+        var trimmedFormula = amountFormula?.Trim();
+
+        if (!string.IsNullOrWhiteSpace(trimmedFormula))
+        {
+            if (!SafeArithmeticEvaluator.TryEvaluate(trimmedFormula, out var evaluated, out var evalError))
+            {
+                return new AmountResolution(
+                    AmountOutcome.NeedsClarification,
+                    0m,
+                    rawDescription,
+                    $"Couldn't calculate {label} from '{trimmedFormula}' ({evalError}). Please reply with your net amount.");
+            }
+
+            if (evaluated < 0m)
+            {
+                return new AmountResolution(
+                    AmountOutcome.NeedsClarification,
+                    0m,
+                    rawDescription,
+                    $"'{trimmedFormula}' evaluates to {evaluated:0.##} for {label} (more received than spent). Please confirm your net share.");
+            }
+
+            if (evaluated == 0m)
+            {
+                return new AmountResolution(
+                    AmountOutcome.Skip,
+                    0m,
+                    rawDescription,
+                    $"Net expense for {label} is 0 ({trimmedFormula}) — nothing logged.");
+            }
+
+            var hasOperator = trimmedFormula.IndexOfAny(['+', '-', '*', '/']) >= 0;
+            var finalDescription = hasOperator
+                ? string.IsNullOrWhiteSpace(rawDescription)
+                    ? $"({trimmedFormula})"
+                    : $"{rawDescription.Trim()} ({trimmedFormula})"
+                : rawDescription?.Trim();
+
+            return new AmountResolution(AmountOutcome.Log, evaluated, finalDescription, null);
+        }
+
+        if (fallbackAmount is > 0m)
+        {
+            var rounded = Math.Round(fallbackAmount.Value, 2, MidpointRounding.AwayFromZero);
+            return new AmountResolution(AmountOutcome.Log, rounded, rawDescription?.Trim(), null);
+        }
+
+        return new AmountResolution(
+            AmountOutcome.NeedsClarification,
+            0m,
+            rawDescription,
+            hasExistingClarification
+                ? null
+                : $"Please specify the amount or headcount for {label} so I can log your share.");
+    }
+
     private static DateOnly ParseDateOrDefault(string? isoDate, DateOnly fallback)
     {
         if (!string.IsNullOrWhiteSpace(isoDate) &&
@@ -304,4 +411,17 @@ public sealed class VoiceIngestionService : IVoiceIngestionService
         try { return TimeZoneInfo.FindSystemTimeZoneById(tzId); }
         catch { return TimeZoneInfo.Utc; }
     }
+
+    private enum AmountOutcome
+    {
+        Log,
+        Skip,
+        NeedsClarification
+    }
+
+    private sealed record AmountResolution(
+        AmountOutcome Outcome,
+        decimal NetAmount,
+        string? Description,
+        string? Note);
 }

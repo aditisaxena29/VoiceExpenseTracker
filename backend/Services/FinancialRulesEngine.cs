@@ -40,9 +40,10 @@ public sealed class FinancialRulesEngine : IFinancialRulesEngine
 
     public NormalizedExpense NormalizeExpense(ExtractedExpenseDto raw, double overallConfidence, TimeZoneInfo userTz)
     {
-        var amount = Math.Round(raw.Amount, 2, MidpointRounding.AwayFromZero);
-        if (amount <= 0)
+        if (raw.Amount is not > 0m)
             throw new ArgumentOutOfRangeException(nameof(raw.Amount), "Expense amount must be greater than zero.");
+
+        var amount = Math.Round(raw.Amount.Value, 2, MidpointRounding.AwayFromZero);
 
         var currency = string.IsNullOrWhiteSpace(raw.Currency)
             ? "INR"

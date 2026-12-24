@@ -20,7 +20,13 @@ public sealed class ExtractionPayload
 public sealed class ExtractedExpenseDto
 {
     [JsonPropertyName("amount")]
-    public decimal Amount { get; set; }
+    public decimal? Amount { get; set; }
+
+    [JsonPropertyName("amountFormula")]
+    public string? AmountFormula { get; set; }
+
+    [JsonPropertyName("calculationNote")]
+    public string? CalculationNote { get; set; }
 
     [JsonPropertyName("currency")]
     public string? Currency { get; set; }

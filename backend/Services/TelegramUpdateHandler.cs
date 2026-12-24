@@ -442,12 +442,15 @@ public sealed class TelegramUpdateHandler : ITelegramUpdateHandler
 
         if (result.SavedExpenses.Count == 0 && result.SavedHabits.Count == 0)
         {
-            sb.AppendLine("No expenses or habits were detected in that message.");
             if (!string.IsNullOrWhiteSpace(result.ClarificationNeeded))
             {
                 sb.AppendLine($"❓ {Encode(result.ClarificationNeeded)}");
             }
-            sb.AppendLine("\nTip: Send <code>/help</code> to see examples, or prefix questions with <code>/ask</code>.");
+            else
+            {
+                sb.AppendLine("No expenses or habits were detected in that message.");
+                sb.AppendLine("\nTip: Send <code>/help</code> to see examples, or prefix questions with <code>/ask</code>.");
+            }
             await _telegram.SendMessageAsync(chatId, sb.ToString(), replyToMessageId, ct);
             return;
         }
@@ -864,7 +867,8 @@ public sealed class TelegramUpdateHandler : ITelegramUpdateHandler
     private static string FormatMoney(decimal amount, string? currency)
     {
         var code = string.IsNullOrWhiteSpace(currency) ? "INR" : currency.Trim().ToUpperInvariant();
-        return code == "INR" ? $"₹{amount:N0}" : $"{Encode(code)} {amount:N0}";
+        var formatted = amount % 1m == 0m ? $"{amount:N0}" : $"{amount:N2}";
+        return code == "INR" ? $"₹{formatted}" : $"{Encode(code)} {formatted}";
     }
 
     private static string Encode(string? value) => WebUtility.HtmlEncode(value ?? string.Empty);

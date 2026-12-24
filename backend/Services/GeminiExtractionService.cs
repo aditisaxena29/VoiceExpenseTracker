@@ -68,6 +68,15 @@ public sealed class GeminiExtractionService : IExtractionService
             - For habits, normalize the habit name concisely in Title Case (e.g., "Running", "Workout", "Water Intake", "Reading", "Meditation") with numeric value and unit (e.g., "km", "mins", "liters", "pages", "count").
             - Never invent items not present in the transcript. Return empty arrays if none exist.
             - Set confidence between 0.0 and 1.0. If an amount or action is ambiguous, set clarificationNeeded to a brief question.
+
+            Amount calculation rules:
+            - Populate amountFormula with a plain arithmetic expression for ONLY the user's own net personal expense, not the full group bill.
+            - Use only the original numbers from the message with explicit operators (+, -, *, /, parentheses). Do NOT pre-calculate the result, and do NOT include currency symbols, commas, or '%' signs.
+            - Convert percentages and words into standard math: "15% off" -> * (1 - 0.15), "18% GST" -> * 1.18, "split 3 ways" -> / 3, "half" -> / 2.
+            - Subtract reimbursements, refunds, or cashback from the total paid (e.g., "Spent 500, got 200 from A and 50 from B" -> "500 - 200 - 50").
+            - If multiple items have different splits or reimbursements, emit separate expense items.
+            - If a split/share is requested without enough numbers (e.g., "split with friends" with no headcount), set amountFormula and amount to null and ask a short question in clarificationNeeded.
+            - For simple single expenses (e.g., "Spent 250 on lunch"), set amountFormula to "250" and leave amount null.
             """;
 
         var requestBody = new
@@ -180,7 +189,24 @@ public sealed class GeminiExtractionService : IExtractionService
                     type = "OBJECT",
                     properties = new
                     {
-                        amount = new { type = "NUMBER" },
+                        amount = new
+                        {
+                            type = "NUMBER",
+                            nullable = true,
+                            description = "Optional fallback plain numeric amount. Leave null when amountFormula is provided or when required numbers are missing."
+                        },
+                        amountFormula = new
+                        {
+                            type = "STRING",
+                            nullable = true,
+                            description = "Plain arithmetic expression for ONLY the user's net personal expense using only digits, '.', '+', '-', '*', '/', '(', ')'. No commas, currency symbols, or '%' signs. Null if required numbers (like headcount) are missing."
+                        },
+                        calculationNote = new
+                        {
+                            type = "STRING",
+                            nullable = true,
+                            description = "Short human-readable explanation of amountFormula, e.g. 'Paid 500 minus 200 (A) minus 50 (B)'."
+                        },
                         currency = new { type = "STRING" },
                         category = new { type = "STRING" },
                         merchant = new { type = "STRING", nullable = true },
@@ -188,7 +214,7 @@ public sealed class GeminiExtractionService : IExtractionService
                         bucketHint = new { type = "STRING", @enum = new[] { "needs", "wants", "invest" } },
                         occurredDate = new { type = "STRING", nullable = true }
                     },
-                    required = new[] { "amount", "currency", "category", "bucketHint" }
+                    required = new[] { "currency", "category", "bucketHint" }
                 }
             },
             habits = new
